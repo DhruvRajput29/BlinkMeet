@@ -9,7 +9,7 @@ export const runtimeState = {
   activeRooms: new Map(),
   userRoom: new Map(),
   rateBuckets: new Map(),
-  disconnectTimers: new Map(), // userId -> disconnect timeout
+  disconnectTimers: new Map(),
 };
 
 const RECONNECT_GRACE_PERIOD = 5000;
@@ -320,12 +320,18 @@ export function initSocket(io) {
         : entry
     );
 
-    // Record online only for a genuinely new online session.
+    // Record and broadcast only a genuinely new online session.
     if (isFirstConnection) {
       recordSocketActivity(socket, userId, {
         action: "USER_ONLINE",
         category: "presence",
         description: "User came online.",
+      });
+
+      // Notify connected clients that this user is online.
+      io.emit("presence:changed", {
+        userId,
+        online: true,
       });
     }
 
@@ -641,6 +647,11 @@ export function initSocket(io) {
 
             // The user is genuinely offline.
             runtimeState.onlineUsers.delete(userId);
+
+            io.emit("presence:changed", {
+              userId,
+              online: false,
+            });
 
             recordSocketActivity(socket, userId, {
               action: "USER_OFFLINE",

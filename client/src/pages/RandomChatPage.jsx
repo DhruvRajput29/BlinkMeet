@@ -194,7 +194,7 @@ export function RandomChatPage() {
   };
 
   return (
-    <UserLayout maxWidth="max-w-5xl">
+    <UserLayout maxWidth="max-w-5xl" showNavbar={false} >  
       {/* Idle State */}
       {phase === "idle" && (
         <div className="rounded-2xl border border-slate-800 bg-slate-900 p-6 text-center shadow-sm sm:p-10">

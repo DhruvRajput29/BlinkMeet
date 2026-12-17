@@ -1,6 +1,17 @@
+
 import React from "react";
 import { Link } from "react-router-dom";
-import { Hash, Cpu, Music, Gamepad2, Palette, Coffee, Globe, ArrowRight } from "lucide-react";
+import {
+  Hash,
+  Cpu,
+  Music,
+  Gamepad2,
+  Palette,
+  Coffee,
+  Globe,
+  ArrowRight,
+} from "lucide-react";
+
 import { PublicLayout } from "../components/layouts/PublicLayout";
 import { useAuth } from "../context/AuthContext";
 
@@ -56,6 +67,7 @@ export function ChatRoomsPage() {
       <div className="grid gap-5 sm:grid-cols-2 lg:grid-cols-3">
         {CHANNELS.map((ch) => {
           const Icon = ch.icon;
+
           const target = user
             ? `/random-chat?topic=${encodeURIComponent(ch.topic)}`
             : "/register";
@@ -63,20 +75,27 @@ export function ChatRoomsPage() {
           return (
             <div
               key={ch.topic}
-              className="flex flex-col justify-between rounded-2xl border border-slate-800 bg-slate-900 p-6 transition hover:border-violet-500/40"
+              className="flex flex-col justify-between rounded-2xl border border-slate-700/70 bg-slate-900/85 p-6 shadow-lg backdrop-blur-sm transition duration-200 hover:-translate-y-1 hover:border-violet-500/60 hover:bg-slate-800/90"
             >
               <div>
                 <div className="mb-4 flex items-center justify-between">
                   <div className="flex h-10 w-10 items-center justify-center rounded-xl border border-violet-500/25 bg-violet-500/15 text-violet-300">
                     <Icon className="h-5 w-5" />
                   </div>
-                  <span className="inline-flex items-center gap-1 rounded-full border border-slate-700 bg-slate-800 px-2.5 py-0.5 text-[11px] font-semibold text-slate-300">
+
+                  <span className="inline-flex items-center gap-1 rounded-full border border-slate-700 bg-slate-800/90 px-2.5 py-0.5 text-[11px] font-semibold text-slate-300">
                     <Hash className="h-3 w-3 text-violet-400" />
                     {ch.topic}
                   </span>
                 </div>
-                <h2 className="mb-1.5 text-lg font-bold text-white">{ch.title}</h2>
-                <p className="text-sm leading-relaxed text-slate-400">{ch.desc}</p>
+
+                <h2 className="mb-1.5 text-lg font-bold text-white">
+                  {ch.title}
+                </h2>
+
+                <p className="text-sm leading-relaxed text-slate-300">
+                  {ch.desc}
+                </p>
               </div>
 
               <Link

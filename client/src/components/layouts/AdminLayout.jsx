@@ -10,7 +10,7 @@ const ADMIN_TABS = [
 export function AdminLayout({ title, subtitle, action, children }) {
   return (
     <div className="mx-auto w-full max-w-7xl px-4 py-6 sm:px-6 sm:py-8">
-      <nav
+      {/* <nav
         aria-label="Admin navigation"
         className="mb-6 flex items-center gap-2 overflow-x-auto rounded-2xl border border-slate-800 bg-slate-900/80 p-1.5"
       >
@@ -34,7 +34,7 @@ export function AdminLayout({ title, subtitle, action, children }) {
             </NavLink>
           );
         })}
-      </nav>
+      </nav> */}
 
       {(title || subtitle || action) && (
         <div className="mb-6 flex flex-wrap items-center justify-between gap-4">

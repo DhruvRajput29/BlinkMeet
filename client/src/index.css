@@ -5,11 +5,31 @@
 }
 
 @theme {
-  --color-brand-900: #2b2060;
-  --color-brand-800: #3b2d7d;
-  --color-brand-700: #53429b;
-  --color-brand-600: #6d59c9;
-  --color-brand-500: #8b78e6;
-  --color-brand-100: #ede9fe;
-  --color-brand-50: #f5f3ff;
+  --color-brand-950: #0b162c;
+  --color-brand-900: #13254a;
+  --color-brand-800: #1d4ed8;
+  --color-brand-700: #2563eb;
+  --color-brand-600: #3b82f6;
+  --color-brand-500: #60a5fa;
+  --color-brand-100: #dbeafe;
+  --color-brand-50: #eff6ff;
+}
+
+/* Subtle dark scrollbar matching the obsidian workspace */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.18);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(148, 163, 184, 0.32);
 }

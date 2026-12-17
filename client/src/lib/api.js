@@ -1,3 +1,4 @@
+
 const TOKEN_KEY = "blinkmeet_token";
 
 export function getToken() {
@@ -14,10 +15,19 @@ export function setToken(token) {
 
 export async function apiRequest(path, options = {}) {
   const token = getToken();
+  const isFormData = options.body instanceof FormData;
+
   const headers = {
-    "Content-Type": "application/json",
+    ...(isFormData ? {} : { "Content-Type": "application/json" }),
     ...(options.headers || {}),
   };
+
+  // Let the browser set the multipart boundary for FormData.
+  if (isFormData) {
+    delete headers["Content-Type"];
+    delete headers["content-type"];
+  }
+
   if (token) {
     headers.Authorization = `Bearer ${token}`;
   }
@@ -28,8 +38,10 @@ export async function apiRequest(path, options = {}) {
   });
 
   const data = await res.json().catch(() => ({}));
+
   if (!res.ok) {
     throw new Error(data.error || "Something went wrong.");
   }
+
   return data;
 }
