@@ -11,6 +11,9 @@ import {
   MessageCircle,
   RefreshCw,
   UserRound,
+  UserPlus,
+  UserCheck,
+  Clock,
 } from "lucide-react";
 
 import { PublicLayout } from "../components/layouts/PublicLayout";
@@ -23,6 +26,8 @@ export function TalkToStrangersPage() {
   const [members, setMembers] = useState([]);
   const [loadingMembers, setLoadingMembers] = useState(false);
   const [memberError, setMemberError] = useState("");
+  const [actionLoadingId, setActionLoadingId] = useState(null);
+  const [actionError, setActionError] = useState("");
 
   const loadMembers = async () => {
     if (!user) return;
@@ -78,6 +83,32 @@ export function TalkToStrangersPage() {
     };
   }, [user, socket]);
 
+  const handleAddFriend = async (memberId) => {
+    try {
+      setActionLoadingId(memberId);
+      setActionError("");
+
+      await apiRequest("/friends/requests", {
+        method: "POST",
+        body: JSON.stringify({
+          recipientId: memberId,
+        }),
+      });
+
+      setMembers((previous) =>
+        previous.map((member) =>
+          String(member.id) === String(memberId)
+            ? { ...member, friendStatus: "request_sent" }
+            : member
+        )
+      );
+    } catch (error) {
+      setActionError(error.message || "Unable to send friend request.");
+    } finally {
+      setActionLoadingId(null);
+    }
+  };
+
   const onlineMembers = useMemo(
     () =>
       members.filter(
@@ -87,6 +118,57 @@ export function TalkToStrangersPage() {
       ),
     [members, user]
   );
+
+  const renderFriendAction = (member) => {
+    const status = member.friendStatus || "none";
+    const isLoading = actionLoadingId === member.id;
+
+    if (status === "friends") {
+      return (
+        <div className="flex w-full items-center justify-center gap-2 rounded-lg border border-emerald-500/20 bg-emerald-500/10 px-3 py-2.5 text-sm font-semibold text-emerald-400">
+          <UserCheck className="h-4 w-4" />
+          Friends
+        </div>
+      );
+    }
+
+    if (status === "request_sent") {
+      return (
+        <div className="flex w-full items-center justify-center gap-2 rounded-lg border border-amber-500/20 bg-amber-500/10 px-3 py-2.5 text-sm font-semibold text-amber-300">
+          <Clock className="h-4 w-4" />
+          Request Sent
+        </div>
+      );
+    }
+
+    if (status === "request_received") {
+      return (
+        <Link
+          to="/friend-requests"
+          className="flex w-full items-center justify-center gap-2 rounded-lg border border-brand-500/30 bg-brand-500/10 px-3 py-2.5 text-sm font-semibold text-brand-300 transition hover:bg-brand-600 hover:text-white"
+        >
+          <UserCheck className="h-4 w-4" />
+          Respond to Request
+        </Link>
+      );
+    }
+
+    return (
+      <button
+        type="button"
+        onClick={() => handleAddFriend(member.id)}
+        disabled={isLoading}
+        className="flex w-full items-center justify-center gap-2 rounded-lg border border-brand-500/30 bg-brand-600 px-3 py-2.5 text-sm font-semibold text-white transition hover:bg-brand-500 disabled:cursor-not-allowed disabled:opacity-60"
+      >
+        {isLoading ? (
+          <RefreshCw className="h-4 w-4 animate-spin" />
+        ) : (
+          <UserPlus className="h-4 w-4" />
+        )}
+        {isLoading ? "Sending..." : "Add Friend"}
+      </button>
+    );
+  };
 
   return (
     <PublicLayout
@@ -186,6 +268,19 @@ export function TalkToStrangersPage() {
             </div>
           </div>
 
+          {actionError && (
+            <div className="rounded-xl border border-red-500/20 bg-red-500/10 px-4 py-3 text-sm text-red-300">
+              {actionError}
+              <button
+                type="button"
+                onClick={() => setActionError("")}
+                className="ml-2 font-semibold text-red-200 underline"
+              >
+                Dismiss
+              </button>
+            </div>
+          )}
+
           {!user ? (
             <div className="rounded-2xl border border-slate-700/70 bg-slate-900/85 px-6 py-10 text-center backdrop-blur-sm">
               <Users className="mx-auto mb-3 h-10 w-10 text-slate-500" />
@@ -256,7 +351,15 @@ export function TalkToStrangersPage() {
                   >
                     <div className="flex items-center gap-3">
                       <div className="relative flex h-12 w-12 shrink-0 items-center justify-center rounded-full border border-violet-500/20 bg-violet-500/15 text-base font-bold text-violet-300">
-                        {initials || <UserRound className="h-5 w-5" />}
+                        {member.avatarUrl ? (
+                          <img
+                            src={member.avatarUrl}
+                            alt={member.name || "Member"}
+                            className="h-full w-full rounded-full object-cover"
+                          />
+                        ) : (
+                          initials || <UserRound className="h-5 w-5" />
+                        )}
 
                         <span className="absolute bottom-0 right-0 h-3.5 w-3.5 rounded-full border-2 border-slate-900 bg-emerald-500" />
                       </div>
@@ -284,13 +387,17 @@ export function TalkToStrangersPage() {
                       </div>
                     )}
 
-                    <Link
-                      to={`/messages?user=${encodeURIComponent(member.id)}`}
-                      className="mt-4 flex w-full items-center justify-center gap-2 rounded-lg border border-slate-700 bg-slate-800 px-3 py-2.5 text-sm font-semibold text-slate-200 transition hover:border-brand-500 hover:bg-brand-600 hover:text-white"
-                    >
-                      <MessageCircle className="h-4 w-4" />
-                      Send Message
-                    </Link>
+                    <div className="mt-4 space-y-2">
+                      {renderFriendAction(member)}
+
+                      <Link
+                        to={`/messages?user=${encodeURIComponent(member.id)}`}
+                        className="flex w-full items-center justify-center gap-2 rounded-lg border border-slate-700 bg-slate-800 px-3 py-2.5 text-sm font-semibold text-slate-200 transition hover:border-brand-500 hover:bg-brand-600 hover:text-white"
+                      >
+                        <MessageCircle className="h-4 w-4" />
+                        Send Message
+                      </Link>
+                    </div>
                   </div>
                 );
               })}

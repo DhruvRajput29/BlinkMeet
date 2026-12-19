@@ -90,7 +90,6 @@ export function SettingsPage() {
     <UserLayout
       title="Account & Privacy Settings"
       subtitle="Control chat privacy, manage blocked users, and update your password."
-      maxWidth="max-w-4xl"
     >
       <div className="space-y-6">
         <StatusBanner type={feedback.type || "info"} message={feedback.text} />

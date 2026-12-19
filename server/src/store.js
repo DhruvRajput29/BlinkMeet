@@ -8,20 +8,50 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DATA_DIR = path.join(__dirname, "..", "data");
 const DB_PATH = path.join(DATA_DIR, "db.json");
 
+// Fixed IDs of the built-in demo accounts.
+const DEMO_ACCOUNT_IDS = ["usr-demo-1", "usr-demo-2"];
+
+// Characters that are easy to read and distinguish.
+const FRIEND_CODE_CHARS = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+
+export function generateFriendCode(existingCodes = []) {
+  const usedCodes = new Set(
+    existingCodes.map((code) => String(code).toUpperCase())
+  );
+
+  let friendCode;
+
+  do {
+    const bytes = crypto.randomBytes(6);
+    let code = "";
+
+    for (const byte of bytes) {
+      code += FRIEND_CODE_CHARS[byte % FRIEND_CODE_CHARS.length];
+    }
+
+    friendCode = `BM-${code}`;
+  } while (usedCodes.has(friendCode));
+
+  return friendCode;
+}
+
 export function hashPassword(password) {
   const salt = crypto.randomBytes(16).toString("hex");
   const derived = crypto.scryptSync(password, salt, 64).toString("hex");
+
   return `${salt}:${derived}`;
 }
 
 export function verifyPassword(password, storedHash) {
   const [salt, key] = (storedHash || "").split(":");
+
   if (!salt || !key) return false;
 
   const derived = crypto.scryptSync(password, salt, 64);
   const keyBuf = Buffer.from(key, "hex");
 
   if (derived.length !== keyBuf.length) return false;
+
   return crypto.timingSafeEqual(derived, keyBuf);
 }
 
@@ -32,11 +62,13 @@ function createInitialData() {
     users: [
       {
         id: "usr-admin-1",
+        friendCode: generateFriendCode(),
         name: "Platform Admin",
         email: "admin@blinkmeet.app",
         passwordHash: hashPassword("Admin123!"),
         role: "admin",
         status: "active",
+        isDemo: false,
         country: "United States",
         city: "San Francisco",
         avatarColor: "#3b2d7d",
@@ -51,11 +83,13 @@ function createInitialData() {
       },
       {
         id: "usr-demo-1",
+        friendCode: generateFriendCode(),
         name: "Alex Rivera",
         email: "alex@blinkmeet.app",
         passwordHash: hashPassword("User123!"),
         role: "user",
         status: "active",
+        isDemo: true,
         country: "Canada",
         city: "Toronto",
         avatarColor: "#4f46e5",
@@ -70,11 +104,13 @@ function createInitialData() {
       },
       {
         id: "usr-demo-2",
+        friendCode: generateFriendCode(),
         name: "Maya Lin",
         email: "maya@blinkmeet.app",
         passwordHash: hashPassword("User123!"),
         role: "user",
         status: "active",
+        isDemo: true,
         country: "United Kingdom",
         city: "London",
         avatarColor: "#0d9488",
@@ -163,8 +199,8 @@ function createInitialData() {
 
     contacts: [],
     resetTokens: {},
-
-    // New collection for website-wide activity history
+    friendRequests: [],
+    friendships: [],
     activities: [],
 
     settings: {
@@ -183,7 +219,13 @@ function loadDb() {
 
   if (!fs.existsSync(DB_PATH)) {
     const initial = createInitialData();
-    fs.writeFileSync(DB_PATH, JSON.stringify(initial, null, 2), "utf-8");
+
+    fs.writeFileSync(
+      DB_PATH,
+      JSON.stringify(initial, null, 2),
+      "utf-8"
+    );
+
     return initial;
   }
 
@@ -191,32 +233,107 @@ function loadDb() {
     const parsed = JSON.parse(fs.readFileSync(DB_PATH, "utf-8"));
     const seeded = createInitialData();
 
-    // Ensure existing and new collections exist
-    parsed.notifications = parsed.notifications || seeded.notifications;
-    parsed.profileViews = parsed.profileViews || seeded.profileViews;
-    parsed.directMessages = parsed.directMessages || seeded.directMessages;
-    parsed.reports = parsed.reports || seeded.reports;
-    parsed.contacts = parsed.contacts || [];
-    parsed.resetTokens = parsed.resetTokens || {};
-    parsed.settings = parsed.settings || seeded.settings;
+    parsed.notifications = Array.isArray(parsed.notifications)
+      ? parsed.notifications
+      : seeded.notifications;
 
-    // Activity collection for existing databases
+    parsed.profileViews = Array.isArray(parsed.profileViews)
+      ? parsed.profileViews
+      : seeded.profileViews;
+
+    parsed.directMessages = Array.isArray(parsed.directMessages)
+      ? parsed.directMessages
+      : seeded.directMessages;
+
+    parsed.reports = Array.isArray(parsed.reports)
+      ? parsed.reports
+      : seeded.reports;
+
+    parsed.contacts = Array.isArray(parsed.contacts)
+      ? parsed.contacts
+      : [];
+
+    parsed.resetTokens = parsed.resetTokens || {};
+
+    parsed.settings = {
+      ...seeded.settings,
+      ...(parsed.settings || {}),
+    };
+
     parsed.activities = Array.isArray(parsed.activities)
       ? parsed.activities
       : [];
 
-    parsed.users = (parsed.users || []).map((u) => ({
-      country: "",
-      city: "",
-      ...u,
-    }));
+    parsed.friendRequests = Array.isArray(parsed.friendRequests)
+      ? parsed.friendRequests
+      : [];
+
+    parsed.friendships = Array.isArray(parsed.friendships)
+      ? parsed.friendships
+      : [];
+
+    // Preserve existing user data and add missing defaults.
+    parsed.users = Array.isArray(parsed.users)
+      ? parsed.users.map((u) => ({
+          country: "",
+          city: "",
+          blockedUsers: [],
+          isDemo: false,
+          ...u,
+        }))
+      : [];
+
+    let databaseChanged = false;
+
+    // Mark existing built-in demo accounts.
+    // This also protects demo accounts already present in db.json.
+    for (const user of parsed.users) {
+      if (DEMO_ACCOUNT_IDS.includes(user.id) && user.isDemo !== true) {
+        user.isDemo = true;
+        databaseChanged = true;
+      }
+    }
+
+    // Assign Friend IDs to existing users and repair duplicates.
+    const usedCodes = new Set();
+
+    for (const user of parsed.users) {
+      const existingCode = String(user.friendCode || "").toUpperCase();
+
+      if (
+        !/^BM-[A-HJ-NP-Z2-9]{6}$/.test(existingCode) ||
+        usedCodes.has(existingCode)
+      ) {
+        user.friendCode = generateFriendCode([...usedCodes]);
+        databaseChanged = true;
+      } else {
+        user.friendCode = existingCode;
+      }
+
+      usedCodes.add(user.friendCode);
+    }
+
+    // Save only if a migration or Friend ID repair was required.
+    if (databaseChanged) {
+      fs.writeFileSync(
+        DB_PATH,
+        JSON.stringify(parsed, null, 2),
+        "utf-8"
+      );
+    }
 
     return parsed;
   } catch (error) {
     console.error("Database loading failed:", error);
 
     const fallback = createInitialData();
-    fs.writeFileSync(DB_PATH, JSON.stringify(fallback, null, 2), "utf-8");
+
+    fs.writeFileSync(
+      DB_PATH,
+      JSON.stringify(fallback, null, 2),
+      "utf-8"
+    );
+
     return fallback;
   }
 }
@@ -228,10 +345,13 @@ export function saveDb() {
     fs.mkdirSync(DATA_DIR, { recursive: true });
   }
 
-  fs.writeFileSync(DB_PATH, JSON.stringify(db, null, 2), "utf-8");
+  fs.writeFileSync(
+    DB_PATH,
+    JSON.stringify(db, null, 2),
+    "utf-8"
+  );
 }
 
-// Record an activity in the database
 export function logActivity({
   actorId = null,
   actorName = "System",
@@ -273,10 +393,8 @@ export function logActivity({
     createdAt: new Date().toISOString(),
   };
 
-  // Newest activity first
   db.activities.unshift(activity);
 
-  // Prevent unlimited database growth
   const MAX_ACTIVITIES = 10000;
 
   if (db.activities.length > MAX_ACTIVITIES) {
@@ -292,5 +410,6 @@ export function sanitizeUser(user) {
   if (!user) return null;
 
   const { passwordHash, ...safe } = user;
+
   return safe;
 }

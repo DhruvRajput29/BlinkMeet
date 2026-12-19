@@ -3,8 +3,6 @@ import React from "react";
 import { NavLink } from "react-router-dom";
 import {
   LayoutDashboard,
-  Sparkles,
-  Users,
   MessageCircle,
   Eye,
   User,
@@ -29,7 +27,6 @@ export function UserLayout({
 }) {
   return (
     <div className={`mx-auto w-full ${maxWidth} px-4 py-6 sm:px-6 sm:py-8`}>
-
       {/* Sub-navigation bar */}
       {showNavbar && (
         <nav
@@ -65,10 +62,12 @@ export function UserLayout({
             {title && (
               <h1 className="text-2xl font-bold text-white">{title}</h1>
             )}
+
             {subtitle && (
               <p className="mt-1 text-sm text-slate-400">{subtitle}</p>
             )}
           </div>
+
           {action}
         </div>
       )}

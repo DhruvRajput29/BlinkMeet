@@ -17,6 +17,7 @@ import {
   Hash,
   Users,
   ShieldCheck,
+  UserCheck,
 } from "lucide-react";
 
 import { useAuth } from "../../context/AuthContext";
@@ -62,8 +63,10 @@ export function Navbar({
 
   const [menuOpen, setMenuOpen] = useState(false);
   const [openDropdown, setOpenDropdown] = useState(null);
+
   const [notifications, setNotifications] = useState([]);
   const [unreadNotifs, setUnreadNotifs] = useState(0);
+
   const [profileViews, setProfileViews] = useState([]);
   const [messagePeers, setMessagePeers] = useState([]);
   const [unreadMessages, setUnreadMessages] = useState(0);
@@ -88,7 +91,9 @@ export function Navbar({
 
       setNotifications(notifRes.notifications || []);
       setUnreadNotifs(notifRes.unreadCount || 0);
+
       setProfileViews(viewsRes.views || []);
+
       setMessagePeers(msgRes.peers || []);
       setUnreadMessages(msgRes.unreadTotal || 0);
     } catch {
@@ -165,7 +170,13 @@ export function Navbar({
 
         {/* BRAND */}
         <Link
-          to={isAdmin ? "/admin" : isRegularUser ? "/talk-to-strangers" : "/login"}
+          to={
+            isAdmin
+              ? "/admin"
+              : isRegularUser
+              ? "/talk-to-strangers"
+              : "/login"
+          }
           className="group flex shrink-0 items-center gap-2.5"
         >
           <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-gradient-to-br from-violet-500 to-indigo-600 text-white shadow-lg shadow-violet-900/30 transition duration-200 group-hover:-translate-y-0.5">
@@ -204,30 +215,59 @@ export function Navbar({
               )}
 
               {canAccessPage(user, "members") ? (
-                <NavLink to="/members" className={navLinkClass}>
+                <NavLink
+                  to="/members"
+                  className={navLinkClass}
+                >
                   <Users className="h-3.5 w-3.5" />
                   Members
                 </NavLink>
               ) : (
-                <NavLink to="/safety" className={navLinkClass}>
+                <NavLink
+                  to="/safety"
+                  className={navLinkClass}
+                >
                   <ShieldCheck className="h-3.5 w-3.5" />
                   Safety
                 </NavLink>
               )}
 
+              {/* FRIENDS */}
+              <NavLink
+                to="/friends"
+                className={navLinkClass}
+              >
+                <UserCheck className="h-3.5 w-3.5" />
+                Friends
+              </NavLink>
+
               {canAccessPage(user, "dashboard") && (
-                <NavLink to="/dashboard" className={navLinkClass}>
+                <NavLink
+                  to="/dashboard"
+                  className={navLinkClass}
+                >
                   <LayoutDashboard className="h-3.5 w-3.5" />
                   Overview
                 </NavLink>
               )}
+              <NavLink
+                to="/home"
+                className={navLinkClass}
+              >
+                <UserCheck className="h-3.5 w-3.5" />
+                Home
+              </NavLink>
             </>
           )}
 
           {/* ADMIN NAVIGATION */}
           {isAdmin && showAdminNav && (
             <>
-              <NavLink to="/admin" end className={navLinkClass}>
+              <NavLink
+                to="/admin"
+                end
+                className={navLinkClass}
+              >
                 <Shield className="h-3.5 w-3.5" />
                 Admin Panel
               </NavLink>

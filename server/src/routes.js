@@ -1,50 +1,233 @@
 
 import express from "express";
-import crypto from "crypto";
-import {
-  db,
-  hashPassword,
-  saveDb,
-  sanitizeUser,
-  verifyPassword,
-  logActivity,
-} from "./store.js";
+import crypto from "node:crypto";
+import path from "node:path";
+import fs from "node:fs";
+import { fileURLToPath } from "node:url";
+import multer from "multer";
+
+// Keep these helpers to preserve compatibility with existing password hashes.
+// No JSON database operations are used in this file.
+import { hashPassword, verifyPassword } from "./store.js";
+
 import {
   requireAdmin,
   requireAuth,
   requireUserOnly,
   signToken,
 } from "./auth.js";
-import { runtimeState } from "./socket.js";
 
-export function createRouter() {
-  const router = express.Router();
+import { runtimeState, disconnectUser } from "./socket.js";
+import {
+  sendVerificationEmail,
+  sendPasswordResetEmail,
+} from "./utils/mailer.js";
+import { verifyFirebaseIdToken } from "./config/firebaseAdmin.js";
+import User from "./models/User.js";
+import Setting from "./models/Setting.js";
+import Activity from "./models/Activity.js";
+import Notification from "./models/Notification.js";
+import DirectMessage from "./models/DirectMessage.js";
+import ProfileView from "./models/ProfileView.js";
+import FriendRequest from "./models/FriendRequest.js";
+import Friendship from "./models/Friendship.js";
+import Report from "./models/Report.js";
+import Contact from "./models/Contact.js";
+import ResetToken from "./models/ResetToken.js";
+import EmailVerification from "./models/EmailVerification.js";
 
-  // ==================== Activity Logger ====================
-  const recordActivity = (req, details) => {
+const asyncHandler = (fn) => (req, res, next) =>
+  Promise.resolve(fn(req, res, next)).catch(next);
+
+const makeId = (prefix, length = 8) =>
+  `${prefix}-${crypto.randomUUID().replace(/-/g, "").slice(0, length)}`;
+
+const now = () => new Date();
+
+const sanitizeUser = (user) => {
+  if (!user) return null;
+
+  const {
+    passwordHash,
+    googleId,
+    __v,
+    _id,
+    ...safeUser
+  } = typeof user.toObject === "function" ? user.toObject() : user;
+
+  return safeUser;
+};
+
+const getFriendCode = () => {
+  const chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+  let code = "BM-";
+
+  for (let i = 0; i < 6; i += 1) {
+    code += chars[crypto.randomInt(chars.length)];
+  }
+
+  return code;
+};
+
+const generateUniqueFriendCode = async () => {
+  for (let attempt = 0; attempt < 20; attempt += 1) {
+    const code = getFriendCode();
+    const exists = await User.exists({ friendCode: code });
+
+    if (!exists) return code;
+  }
+
+  throw new Error("Unable to generate a unique Friend ID.");
+};
+
+const isActiveUser = (user) => Boolean(user && user.status === "active");
+const isDemoAccount = (user) => Boolean(user?.isDemo);
+
+const demoAccountError = (action) => ({
+  error: `Demo accounts cannot ${action}.`,
+});
+
+const hasBlockedEither = (user, otherUser) =>
+  (user?.blockedUsers || []).includes(otherUser.id) ||
+  (otherUser?.blockedUsers || []).includes(user.id);
+
+const getFriendProfile = (user) => ({
+  id: user.id,
+  name: user.name,
+  country: user.country || "",
+  city: user.city || "",
+  bio: user.bio || "",
+  avatar: user.avatar || null,
+  avatarUrl: user.avatarUrl || null,
+  avatarColor: user.avatarColor,
+  online: runtimeState.onlineUsers.has(user.id),
+});
+
+const areFriends = async (userId, friendId) =>
+  Boolean(
+    await Friendship.exists({
+      $or: [
+        { userIds: { $all: [userId, friendId] } },
+        { user1Id: userId, user2Id: friendId },
+        { user1Id: friendId, user2Id: userId },
+      ],
+    })
+  );
+
+const getPlatformSettings = async () => {
+  return Setting.findOneAndUpdate(
+    { key: "platform" },
+    {
+      $setOnInsert: {
+        key: "platform",
+        maxMessagesPerMinute: 25,
+        allowNewRegistrations: true,
+        maintenanceMode: false,
+        profanityFilterEnabled: true,
+      },
+    },
+    { upsert: true, new: true, setDefaultsOnInsert: true }
+  ).lean();
+};
+
+const recordActivity = async (req, details = {}) => {
+  try {
     const user = req.user || null;
 
-    return logActivity({
+    await Activity.create({
+      id: makeId("activity", 12),
       actorId: user?.id || details.actorId || null,
       actorName: user?.name || details.actorName || "Unknown visitor",
       actorEmail: user?.email || details.actorEmail || null,
       actorRole: user?.role || details.actorRole || "guest",
-
-      action: details.action,
+      action: details.action || "UNKNOWN_ACTION",
       category: details.category || "system",
       description: details.description || "",
-
       targetUserId: details.targetUserId || null,
       targetUserName: details.targetUserName || null,
-
       metadata: details.metadata || {},
-      ipAddress: req.ip || null,
-      userAgent: req.get("user-agent") || null,
+      ipAddress: req?.ip || null,
+      userAgent: req?.get?.("user-agent") || null,
       status: details.status || "success",
+      createdAt: now(),
     });
-  };
+  } catch (error) {
+    console.error("Activity logging failed:", error.message);
+  }
+};
+
+const createNotification = async ({
+  userId,
+  type,
+  title,
+  body,
+  link,
+  createdAt = now(),
+}) => {
+  return Notification.create({
+    id: makeId("notif"),
+    userId,
+    type,
+    title,
+    body,
+    link,
+    read: false,
+    createdAt,
+  });
+};
+
+export function createRouter() {
+  const router = express.Router();
+
+  // ==================== Profile Image Upload ====================
+
+  const __dirname = path.dirname(fileURLToPath(import.meta.url));
+  const PROFILE_UPLOAD_DIR = path.join(
+    __dirname,
+    "..",
+    "uploads",
+    "profiles"
+  );
+
+  fs.mkdirSync(PROFILE_UPLOAD_DIR, { recursive: true });
+
+  const profileUpload = multer({
+    storage: multer.diskStorage({
+      destination: (_req, _file, cb) =>
+        cb(null, PROFILE_UPLOAD_DIR),
+      filename: (_req, file, cb) => {
+        const extensions = {
+          "image/jpeg": ".jpg",
+          "image/png": ".png",
+          "image/webp": ".webp",
+        };
+
+        cb(
+          null,
+          `${crypto.randomUUID()}${extensions[file.mimetype] || ""}`
+        );
+      },
+    }),
+    limits: { fileSize: 5 * 1024 * 1024 },
+    fileFilter: (_req, file, cb) => {
+      const allowedTypes = [
+        "image/jpeg",
+        "image/png",
+        "image/webp",
+      ];
+
+      if (!allowedTypes.includes(file.mimetype)) {
+        return cb(
+          new Error("Only JPG, PNG and WEBP images are allowed.")
+        );
+      }
+
+      cb(null, true);
+    },
+  });
 
   // ==================== Health ====================
+
   router.get("/health", (_req, res) => {
     res.json({
       status: "ok",
@@ -55,451 +238,1067 @@ export function createRouter() {
 
   // ==================== Authentication ====================
 
-  router.post("/auth/register", (req, res) => {
-    if (!db.settings.allowNewRegistrations) {
-      return res.status(403).json({
-        error: "New registrations are temporarily paused.",
-      });
-    }
-
-    const { name, email, password, country, city } = req.body || {};
-
-    const cleanName = String(name || "").trim();
-    const cleanEmail = String(email || "").trim().toLowerCase();
-    const cleanCountry = String(country || "").trim();
-    const cleanCity = String(city || "").trim();
-
-    if (cleanName.length < 2) {
-      return res.status(400).json({
-        error: "Display name must be at least 2 characters.",
-      });
-    }
-
-    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
-      return res.status(400).json({
-        error: "Please provide a valid email address.",
-      });
-    }
-
-    if (String(password || "").length < 6) {
-      return res.status(400).json({
-        error: "Password must be at least 6 characters.",
-      });
-    }
-
-    if (!cleanCountry) {
-      return res.status(400).json({
-        error: "Please enter your country.",
-      });
-    }
-
-    if (!cleanCity) {
-      return res.status(400).json({
-        error: "Please enter your city.",
-      });
-    }
-
-    if (db.users.some((u) => u.email === cleanEmail)) {
-      return res.status(409).json({
-        error: "An account with that email already exists.",
-      });
-    }
-
-    const palette = [
-      "#3b2d7d",
-      "#4f46e5",
-      "#0d9488",
-      "#2563eb",
-      "#7c3aed",
-    ];
-
-    const newUser = {
-      id: `usr-${crypto.randomUUID().slice(0, 8)}`,
-      name: cleanName,
-      email: cleanEmail,
-      passwordHash: hashPassword(password),
-      role: "user",
-      status: "active",
-      country: cleanCountry.slice(0, 80),
-      city: cleanCity.slice(0, 80),
-      avatarColor: palette[Math.floor(Math.random() * palette.length)],
-      bio: "",
-      preferences: {
-        topic: "Any",
-        showOnlineStatus: true,
-        allowTypingIndicator: true,
-      },
-      blockedUsers: [],
-      createdAt: new Date().toISOString(),
-    };
-
-    db.users.push(newUser);
-
-    db.notifications.unshift({
-      id: `notif-${crypto.randomUUID().slice(0, 8)}`,
-      userId: newUser.id,
-      type: "system",
-      title: "Welcome to BlinkMeet",
-      body: "Your account is ready. Jump into Random Chat or update your profile!",
-      link: "/random-chat",
-      read: false,
-      createdAt: new Date().toISOString(),
-    });
-
-    saveDb();
-
-    recordActivity(req, {
-      actorId: newUser.id,
-      actorName: newUser.name,
-      actorEmail: newUser.email,
-      actorRole: newUser.role,
-      action: "USER_REGISTERED",
-      category: "authentication",
-      description: `${newUser.name} created a BlinkMeet account.`,
-      targetUserId: newUser.id,
-      targetUserName: newUser.name,
-      metadata: {
-        registrationMethod: "email",
-      },
-    });
-
-    const token = signToken(newUser);
-
-    res.status(201).json({
-      token,
-      user: sanitizeUser(newUser),
+  router.get("/auth/config", (_req, res) => {
+    const googleClientId = process.env.GOOGLE_CLIENT_ID || null;
+    res.json({
+      googleClientId,
+      googleDevFallback:
+        !googleClientId && process.env.NODE_ENV !== "production",
     });
   });
 
-  router.post("/auth/login", (req, res) => {
-    const { email, password, adminOnly } = req.body || {};
+  router.post(
+    "/auth/register/send-code",
+    asyncHandler(async (req, res) => {
+      const settings = await getPlatformSettings();
 
-    const cleanEmail = String(email || "").trim().toLowerCase();
-    const user = db.users.find((u) => u.email === cleanEmail);
+      if (!settings.allowNewRegistrations) {
+        return res.status(403).json({
+          error: "New registrations are temporarily paused.",
+        });
+      }
 
-    if (!user || !verifyPassword(String(password || ""), user.passwordHash)) {
-      recordActivity(req, {
-        action: "LOGIN_FAILED",
-        category: "authentication",
-        description: "A login attempt failed.",
-        actorName: "Unknown visitor",
-        actorEmail: cleanEmail || null,
+      const { name, email, password, country, city } = req.body || {};
+
+      const cleanName = String(name || "").trim();
+      const cleanEmail = String(email || "").trim().toLowerCase();
+      const cleanCountry = String(country || "").trim();
+      const cleanCity = String(city || "").trim();
+
+      if (cleanName.length < 2) {
+        return res.status(400).json({
+          error: "Display name must be at least 2 characters.",
+        });
+      }
+
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+        return res.status(400).json({
+          error: "Please provide a valid email address.",
+        });
+      }
+
+      if (String(password || "").length < 6) {
+        return res.status(400).json({
+          error: "Password must be at least 6 characters.",
+        });
+      }
+
+      if (!cleanCountry) {
+        return res.status(400).json({
+          error: "Please enter your country.",
+        });
+      }
+
+      if (!cleanCity) {
+        return res.status(400).json({
+          error: "Please enter your city.",
+        });
+      }
+
+      if (await User.exists({ email: cleanEmail })) {
+        return res.status(409).json({
+          error: "An account with that email already exists.",
+        });
+      }
+
+      const code = crypto.randomInt(100000, 1000000).toString();
+      const expiresAt = new Date(Date.now() + 15 * 60_000);
+
+      await EmailVerification.findOneAndUpdate(
+        { email: cleanEmail },
+        {
+          $set: {
+            code,
+            attempts: 0,
+            expiresAt,
+            createdAt: now(),
+          },
+        },
+        { upsert: true, new: true }
+      );
+
+      const mailResult = await sendVerificationEmail({
+        to: cleanEmail,
+        name: cleanName,
+        code,
+      });
+
+      await recordActivity(req, {
+        actorName: cleanName,
+        actorEmail: cleanEmail,
         actorRole: "guest",
-        status: "failed",
-      });
-
-      return res.status(401).json({
-        error: "Invalid email or password.",
-      });
-    }
-
-    if (adminOnly && user.role !== "admin") {
-      recordActivity(req, {
-        actorId: user.id,
-        actorName: user.name,
-        actorEmail: user.email,
-        actorRole: user.role,
-        action: "ADMIN_LOGIN_DENIED",
+        action: "REGISTRATION_CODE_SENT",
         category: "authentication",
-        description: "A non-admin account attempted to access the admin portal.",
-        status: "failed",
+        description: `Verification code sent to ${cleanEmail}.`,
+        metadata: { emailSent: mailResult.delivered, mode: mailResult.mode },
       });
 
-      return res.status(403).json({
-        error: "This portal is restricted to administrators.",
+      return res.json({
+        message: mailResult.delivered
+          ? `Verification code sent to ${cleanEmail}.`
+          : `Verification code generated for ${cleanEmail}.`,
+        email: cleanEmail,
+        emailSent: mailResult.delivered,
+        ...(!mailResult.delivered && process.env.NODE_ENV !== "production"
+          ? {
+            devVerificationCode: code,
+            ...(mailResult.previewUrl
+              ? { previewUrl: mailResult.previewUrl }
+              : {}),
+          }
+          : {}),
       });
-    }
+    })
+  );
 
-    if (user.status !== "active") {
-      recordActivity(req, {
-        actorId: user.id,
-        actorName: user.name,
-        actorEmail: user.email,
-        actorRole: user.role,
-        action: "LOGIN_BLOCKED",
+  router.post(
+    "/auth/register",
+    asyncHandler(async (req, res) => {
+      const settings = await getPlatformSettings();
+
+      if (!settings.allowNewRegistrations) {
+        return res.status(403).json({
+          error: "New registrations are temporarily paused.",
+        });
+      }
+
+      const { name, email, password, country, city, verificationCode } =
+        req.body || {};
+
+      const cleanName = String(name || "").trim();
+      const cleanEmail = String(email || "").trim().toLowerCase();
+      const cleanCountry = String(country || "").trim();
+      const cleanCity = String(city || "").trim();
+      const cleanCode = String(verificationCode || "").trim();
+
+      if (cleanName.length < 2) {
+        return res.status(400).json({
+          error: "Display name must be at least 2 characters.",
+        });
+      }
+
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+        return res.status(400).json({
+          error: "Please provide a valid email address.",
+        });
+      }
+
+      if (String(password || "").length < 6) {
+        return res.status(400).json({
+          error: "Password must be at least 6 characters.",
+        });
+      }
+
+      if (!cleanCountry) {
+        return res.status(400).json({
+          error: "Please enter your country.",
+        });
+      }
+
+      if (!cleanCity) {
+        return res.status(400).json({
+          error: "Please enter your city.",
+        });
+      }
+
+      if (!/^\d{6}$/.test(cleanCode)) {
+        return res.status(400).json({
+          error: "Please enter the 6-digit verification code sent to your email.",
+        });
+      }
+
+      if (await User.exists({ email: cleanEmail })) {
+        return res.status(409).json({
+          error: "An account with that email already exists.",
+        });
+      }
+
+      const verificationRecord = await EmailVerification.findOne({
+        email: cleanEmail,
+      }).lean();
+
+      if (!verificationRecord) {
+        return res.status(400).json({
+          error: "Please request a verification code first.",
+        });
+      }
+
+      if (new Date(verificationRecord.expiresAt).getTime() < Date.now()) {
+        await EmailVerification.deleteOne({ email: cleanEmail });
+        return res.status(400).json({
+          error: "Verification code expired. Please request a new code.",
+        });
+      }
+
+      if ((verificationRecord.attempts || 0) >= 5) {
+        await EmailVerification.deleteOne({ email: cleanEmail });
+        return res.status(429).json({
+          error: "Too many failed attempts. Please request a new code.",
+        });
+      }
+
+      if (verificationRecord.code !== cleanCode) {
+        await EmailVerification.updateOne(
+          { email: cleanEmail },
+          { $inc: { attempts: 1 } }
+        );
+        return res.status(400).json({
+          error: "Invalid verification code. Please check your email and try again.",
+        });
+      }
+
+      await EmailVerification.deleteOne({ email: cleanEmail });
+
+      const palette = [
+        "#3b2d7d",
+        "#4f46e5",
+        "#0d9488",
+        "#2563eb",
+        "#7c3aed",
+      ];
+
+      const newUser = await User.create({
+        id: `usr-${crypto.randomUUID().slice(0, 8)}`,
+        friendCode: await generateUniqueFriendCode(),
+        name: cleanName,
+        email: cleanEmail,
+        passwordHash: hashPassword(password),
+        authProvider: "local",
+        emailVerified: true,
+        role: "user",
+        status: "active",
+        isDemo: false,
+        country: cleanCountry.slice(0, 80),
+        city: cleanCity.slice(0, 80),
+        avatarColor: palette[
+          Math.floor(Math.random() * palette.length)
+        ],
+        bio: "",
+        preferences: {
+          topic: "Any",
+          showOnlineStatus: true,
+          allowTypingIndicator: true,
+        },
+        blockedUsers: [],
+        createdAt: now(),
+      });
+
+      await createNotification({
+        userId: newUser.id,
+        type: "system",
+        title: "Welcome to BlinkMeet",
+        body:
+          "Your email is verified and your account is ready. Jump into Random Chat or update your profile!",
+        link: "/random-chat",
+      });
+
+      await recordActivity(req, {
+        actorId: newUser.id,
+        actorName: newUser.name,
+        actorEmail: newUser.email,
+        actorRole: newUser.role,
+        action: "USER_REGISTERED",
         category: "authentication",
-        description: `Login was blocked because the account is ${user.status}.`,
-        status: "failed",
+        description: `${newUser.name} verified their email and created a BlinkMeet account.`,
+        targetUserId: newUser.id,
+        targetUserName: newUser.name,
         metadata: {
-          accountStatus: user.status,
+          registrationMethod: "email_verified",
+          friendCode: newUser.friendCode,
         },
       });
 
-      return res.status(403).json({
-        error: `Account is ${user.status}. Contact support.`,
+      return res.status(201).json({
+        token: signToken(newUser),
+        user: sanitizeUser(newUser),
       });
-    }
+    })
+  );
 
-    const token = signToken(user);
+  router.post(
+    "/auth/google",
+    asyncHandler(async (req, res) => {
+      const { credential } = req.body || {};
 
-    recordActivity(req, {
-      actorId: user.id,
-      actorName: user.name,
-      actorEmail: user.email,
-      actorRole: user.role,
-      action: "USER_LOGIN",
-      category: "authentication",
-      description: `${user.name} logged in.`,
-    });
+      if (!credential || typeof credential !== "string") {
+        return res.status(400).json({
+          error: "Google sign-in credential is required.",
+        });
+      }
 
-    res.json({
-      token,
-      user: sanitizeUser(user),
-    });
-  });
+      let decodedToken;
 
-  router.post("/auth/forgot-password", (req, res) => {
-    const cleanEmail = String(req.body?.email || "").trim().toLowerCase();
-    const user = db.users.find((u) => u.email === cleanEmail);
+      // 1. Verify Firebase ID token using Firebase Admin SDK.
+      try {
+        decodedToken = await verifyFirebaseIdToken(credential);
+      } catch (error) {
+        // Never log or return the Firebase ID token or private credentials.
+        const firebaseError = {
+          code: error?.code || "UNKNOWN",
+          message: error?.message || "Unknown Firebase Admin verification error.",
+          projectId:
+            process.env.FIREBASE_PROJECT_ID ||
+            process.env.GCLOUD_PROJECT ||
+            "Not configured",
+        };
 
-    if (!user) {
+        console.error("Firebase token verification failed:", firebaseError);
+
+        return res.status(401).json({
+          error: "Firebase token verification failed.",
+          // Extra diagnostic information is returned only during local development.
+          ...(process.env.NODE_ENV !== "production"
+            ? {
+                diagnostic: {
+                  code: firebaseError.code,
+                  message: firebaseError.message,
+                  projectId: firebaseError.projectId,
+                  hint:
+                    "Check that FIREBASE_SERVICE_ACCOUNT_BASE64 belongs to the same Firebase project as the frontend.",
+                },
+              }
+            : {}),
+        });
+      }
+
+      // 2. Ensure the user authenticated through Google.
+      if (decodedToken.firebase?.sign_in_provider !== "google.com") {
+        console.error("Google login rejected: unexpected Firebase provider.", {
+          provider: decodedToken.firebase?.sign_in_provider || "missing",
+          audience: decodedToken.aud || "missing",
+        });
+
+        return res.status(401).json({
+          error: "Please sign in using your Google account.",
+          ...(process.env.NODE_ENV !== "production"
+            ? {
+                diagnostic: {
+                  reason: "Unexpected Firebase sign-in provider.",
+                  provider: decodedToken.firebase?.sign_in_provider || null,
+                },
+              }
+            : {}),
+        });
+      }
+
+      // 3. Get the original Google provider ID.
+      const googleId =
+        decodedToken.firebase?.identities?.["google.com"]?.[0] ||
+        decodedToken.sub;
+      const email = String(decodedToken.email || "")
+        .trim()
+        .toLowerCase();
+
+      const name = String(
+        decodedToken.name || email.split("@")[0] || ""
+      )
+        .trim()
+        .slice(0, 50);
+
+      const picture = String(decodedToken.picture || "");
+
+      if (!googleId || !email || !name) {
+        console.error("Google login rejected: required account claims are missing.", {
+          hasGoogleId: Boolean(googleId),
+          hasEmail: Boolean(email),
+          hasName: Boolean(name),
+          audience: decodedToken.aud || "missing",
+        });
+
+        return res.status(401).json({
+          error: "Unable to retrieve your Google account information.",
+        });
+      }
+
+      // 4. Only accept verified email addresses.
+      if (decodedToken.email_verified !== true) {
+        console.error("Google login rejected: email is not verified.", {
+          emailVerified: decodedToken.email_verified ?? null,
+        });
+
+        return res.status(401).json({
+          error: "Your Google account email is not verified.",
+        });
+      }
+
+      // 5. Find an existing account by Google ID or email.
+      let user = await User.findOne({
+        $or: [
+          { googleId },
+          { email },
+        ],
+      })
+        .select("+googleId")
+        .lean();
+
+      if (user) {
+        // Do not allow administrator accounts to use Google login.
+        if (user.role === "admin") {
+          return res.status(403).json({
+            error:
+              "Administrator accounts must sign in with email and password.",
+          });
+        }
+
+        // Do not allow suspended, banned, or deleted accounts.
+        if (user.status !== "active") {
+          await recordActivity(req, {
+            actorId: user.id,
+            actorName: user.name,
+            actorEmail: user.email,
+            actorRole: user.role,
+            action: "LOGIN_BLOCKED",
+            category: "authentication",
+            description:
+              `Google login blocked because account is ${user.status}.`,
+            status: "blocked",
+          });
+
+          return res.status(403).json({
+            error: `Account is ${user.status}. Contact support.`,
+          });
+        }
+
+        // Prevent linking a different Google account to an existing account.
+        if (user.googleId && user.googleId !== googleId) {
+          return res.status(409).json({
+            error:
+              "This email is already associated with a different Google account.",
+          });
+        }
+
+        // Update only missing Google-related information.
+        // Existing account details and passwords remain unchanged.
+        const updates = {
+          emailVerified: true,
+        };
+
+        if (!user.googleId) {
+          updates.googleId = googleId;
+        }
+
+        if (!user.avatarUrl && picture) {
+          updates.avatarUrl = picture;
+        }
+
+        user = await User.findOneAndUpdate(
+          { id: user.id },
+          { $set: updates },
+          { new: true }
+        ).lean();
+
+        await recordActivity(req, {
+          actorId: user.id,
+          actorName: user.name,
+          actorEmail: user.email,
+          actorRole: user.role,
+          action: "USER_LOGIN",
+          category: "authentication",
+          description: `${user.name} signed in with Google.`,
+          metadata: {
+            provider: "firebase_google",
+          },
+        });
+
+        return res.json({
+          token: signToken(user),
+          user: sanitizeUser(user),
+        });
+      }
+
+      // 6. Check whether new registrations are enabled.
+      const settings = await getPlatformSettings();
+
+      if (!settings.allowNewRegistrations) {
+        return res.status(403).json({
+          error: "New registrations are temporarily paused.",
+        });
+      }
+
+      // 7. Create a new BlinkMeet account.
+      const palette = [
+        "#3b2d7d",
+        "#4f46e5",
+        "#0d9488",
+        "#2563eb",
+        "#7c3aed",
+      ];
+
+      const newUser = await User.create({
+        id: `usr-${crypto.randomUUID().slice(0, 8)}`,
+        friendCode: await generateUniqueFriendCode(),
+
+        name,
+        email,
+        googleId,
+
+        authProvider: "google",
+        passwordHash: null,
+        emailVerified: true,
+
+        role: "user",
+        status: "active",
+        isDemo: false,
+
+        country: "",
+        city: "",
+
+        avatarColor:
+          palette[Math.floor(Math.random() * palette.length)],
+
+        avatarUrl: picture,
+        bio: "",
+
+        preferences: {
+          topic: "Any",
+          showOnlineStatus: true,
+          allowTypingIndicator: true,
+        },
+
+        blockedUsers: [],
+        createdAt: now(),
+      });
+
+      // 8. Create welcome notification.
+      await createNotification({
+        userId: newUser.id,
+        type: "system",
+        title: "Welcome to BlinkMeet",
+        body:
+          "You signed in with Google! Update your location in Profile or start chatting right away.",
+        link: "/random-chat",
+      });
+
+      // 9. Record registration activity.
+      await recordActivity(req, {
+        actorId: newUser.id,
+        actorName: newUser.name,
+        actorEmail: newUser.email,
+        actorRole: newUser.role,
+        action: "USER_REGISTERED",
+        category: "authentication",
+        description: `${newUser.name} registered with Google.`,
+        targetUserId: newUser.id,
+        targetUserName: newUser.name,
+        metadata: {
+          registrationMethod: "firebase_google",
+          friendCode: newUser.friendCode,
+        },
+      });
+
+      // 10. Return the normal BlinkMeet JWT session.
+      return res.status(201).json({
+        token: signToken(newUser),
+        user: sanitizeUser(newUser),
+      });
+    })
+  );
+  // ==================== Login ====================
+
+  router.post(
+    "/auth/login",
+    asyncHandler(async (req, res) => {
+      const { email, password, adminOnly } = req.body || {};
+      const cleanEmail = String(email || "").trim().toLowerCase();
+
+      const user = await User.findOne({ email: cleanEmail })
+        .select("+passwordHash")
+        .lean();
+
+      if (
+        !user ||
+        !user.passwordHash ||
+        !verifyPassword(String(password || ""), user.passwordHash)
+      ) {
+        await recordActivity(req, {
+          action: "LOGIN_FAILED",
+          category: "authentication",
+          description: "A login attempt failed.",
+          actorName: "Unknown visitor",
+          actorEmail: cleanEmail || null,
+          actorRole: "guest",
+          status: "failed",
+        });
+
+        return res.status(401).json({
+          error: "Invalid email or password.",
+        });
+      }
+
+      if (adminOnly && user.role !== "admin") {
+        await recordActivity(req, {
+          actorId: user.id,
+          actorName: user.name,
+          actorEmail: user.email,
+          actorRole: user.role,
+          action: "ADMIN_LOGIN_DENIED",
+          category: "authentication",
+          description:
+            "A non-admin account attempted to access the admin portal.",
+          status: "failed",
+        });
+
+        return res.status(403).json({
+          error: "This portal is restricted to administrators.",
+        });
+      }
+
+      if (user.status !== "active") {
+        await recordActivity(req, {
+          actorId: user.id,
+          actorName: user.name,
+          actorEmail: user.email,
+          actorRole: user.role,
+          action: "LOGIN_BLOCKED",
+          category: "authentication",
+          description:
+            `Login was blocked because the account is ${user.status}.`,
+          status: "blocked",
+          metadata: { accountStatus: user.status },
+        });
+
+        return res.status(403).json({
+          error: `Account is ${user.status}. Contact support.`,
+        });
+      }
+
+      await recordActivity(req, {
+        actorId: user.id,
+        actorName: user.name,
+        actorEmail: user.email,
+        actorRole: user.role,
+        action: "USER_LOGIN",
+        category: "authentication",
+        description: `${user.name} logged in.`,
+      });
+
       return res.json({
+        token: signToken(user),
+        user: sanitizeUser(user),
+      });
+    })
+  );
+
+  // ==================== Forgot Password ====================
+
+  router.post(
+    "/auth/forgot-password",
+    asyncHandler(async (req, res) => {
+      const cleanEmail = String(
+        req.body?.email || ""
+      ).trim().toLowerCase();
+
+      const user = await User.findOne({ email: cleanEmail }).lean();
+
+      const genericResponse = {
         message:
-          "If an account exists for that email, a reset code has been generated.",
+          "If an eligible account exists for that email, a reset code has been generated.",
+      };
+
+      if (
+        !user ||
+        !isActiveUser(user) ||
+        isDemoAccount(user)
+      ) {
+        return res.json(genericResponse);
+      }
+
+      const code = crypto.randomInt(100000, 1000000).toString();
+      const expiresAt = new Date(Date.now() + 15 * 60_000);
+
+      await ResetToken.findOneAndUpdate(
+        { email: cleanEmail },
+        {
+          $set: { code, expiresAt, createdAt: now() },
+        },
+        { upsert: true, new: true }
+      );
+
+      const mailResult = await sendPasswordResetEmail({
+        to: cleanEmail,
+        name: user.name,
+        code,
       });
-    }
 
-    const code = String(Math.floor(100000 + Math.random() * 900000));
-
-    db.resetTokens[cleanEmail] = {
-      code,
-      expiresAt: Date.now() + 15 * 60_000,
-    };
-
-    saveDb();
-
-    recordActivity(req, {
-      actorId: user.id,
-      actorName: user.name,
-      actorEmail: user.email,
-      actorRole: user.role,
-      action: "PASSWORD_RESET_REQUESTED",
-      category: "authentication",
-      description: "A password reset code was requested.",
-    });
-
-    res.json({
-      message: "Reset code generated for prototype verification.",
-      demoResetCode: code,
-    });
-  });
-
-  router.post("/auth/reset-password", (req, res) => {
-    const { email, code, newPassword } = req.body || {};
-    const cleanEmail = String(email || "").trim().toLowerCase();
-
-    const record = db.resetTokens[cleanEmail];
-
-    if (
-      !record ||
-      record.code !== String(code || "") ||
-      record.expiresAt < Date.now()
-    ) {
-      return res.status(400).json({
-        error: "Invalid or expired reset code.",
+      await recordActivity(req, {
+        actorId: user.id,
+        actorName: user.name,
+        actorEmail: user.email,
+        actorRole: user.role,
+        action: "PASSWORD_RESET_REQUESTED",
+        category: "authentication",
+        description: "A password reset code was requested.",
       });
-    }
 
-    if (String(newPassword || "").length < 6) {
-      return res.status(400).json({
-        error: "Password must be at least 6 characters.",
+      return res.json({
+        message: mailResult.delivered
+          ? `Reset code sent to ${cleanEmail}.`
+          : "Reset code generated for prototype verification.",
+        ...(!mailResult.delivered && process.env.NODE_ENV !== "production"
+          ? { demoResetCode: code }
+          : {}),
       });
-    }
+    })
+  );
 
-    const user = db.users.find((u) => u.email === cleanEmail);
+  // ==================== Reset Password ====================
 
-    if (!user) {
-      return res.status(404).json({
-        error: "Account not found.",
+  router.post(
+    "/auth/reset-password",
+    asyncHandler(async (req, res) => {
+      const { email, code, newPassword } = req.body || {};
+      const cleanEmail = String(email || "").trim().toLowerCase();
+
+      const user = await User.findOne({ email: cleanEmail }).lean();
+
+      if (!user || !isActiveUser(user)) {
+        return res.status(400).json({
+          error: "This account cannot reset its password.",
+        });
+      }
+
+      if (isDemoAccount(user)) {
+        return res.status(403).json(
+          demoAccountError("reset their password")
+        );
+      }
+
+      const record = await ResetToken.findOne({
+        email: cleanEmail,
+      }).lean();
+
+      if (
+        !record ||
+        record.code !== String(code || "") ||
+        new Date(record.expiresAt).getTime() < Date.now()
+      ) {
+        return res.status(400).json({
+          error: "Invalid or expired reset code.",
+        });
+      }
+
+      if (String(newPassword || "").length < 6) {
+        return res.status(400).json({
+          error: "New password must be at least 6 characters.",
+        });
+      }
+
+      await User.updateOne(
+        { id: user.id },
+        { $set: { passwordHash: hashPassword(newPassword) } }
+      );
+
+      await ResetToken.deleteOne({ email: cleanEmail });
+
+      await recordActivity(req, {
+        actorId: user.id,
+        actorName: user.name,
+        actorEmail: user.email,
+        actorRole: user.role,
+        action: "PASSWORD_RESET_COMPLETED",
+        category: "authentication",
+        description: "The account password was reset successfully.",
       });
-    }
 
-    user.passwordHash = hashPassword(newPassword);
-    delete db.resetTokens[cleanEmail];
+      return res.json({
+        message: "Password updated successfully. You can now log in.",
+      });
+    })
+  );
 
-    saveDb();
-
-    recordActivity(req, {
-      actorId: user.id,
-      actorName: user.name,
-      actorEmail: user.email,
-      actorRole: user.role,
-      action: "PASSWORD_RESET_COMPLETED",
-      category: "authentication",
-      description: "The account password was reset successfully.",
-    });
-
-    res.json({
-      message: "Password updated successfully. You can now log in.",
-    });
-  });
+  // ==================== Current User ====================
 
   router.get("/auth/me", requireAuth, (req, res) => {
-    res.json({
-      user: sanitizeUser(req.user),
-    });
+    res.json({ user: sanitizeUser(req.user) });
   });
 
   // ==================== User Profile & Settings ====================
 
-  router.patch("/users/profile", requireAuth, requireUserOnly, (req, res) => {
-    const { name, bio, country, city, avatarColor, preferences } =
-      req.body || {};
+  router.patch(
+    "/users/profile",
+    requireAuth,
+    requireUserOnly,
+    profileUpload.single("profileImage"),
+    asyncHandler(async (req, res) => {
+      try {
+        const {
+          name,
+          bio,
+          country,
+          city,
+          avatar,
+          avatarColor,
+        } = req.body || {};
 
-    const previousName = req.user.name;
+        const updates = {};
+        const previousName = req.user.name;
 
-    if (typeof name === "string" && name.trim().length >= 2) {
-      req.user.name = name.trim().slice(0, 50);
-    }
+        if (typeof name === "string" && name.trim().length >= 2) {
+          updates.name = name.trim().slice(0, 50);
+        }
 
-    if (typeof bio === "string") {
-      req.user.bio = bio.trim().slice(0, 240);
-    }
+        if (typeof bio === "string") {
+          updates.bio = bio.trim().slice(0, 240);
+        }
 
-    if (typeof country === "string") {
-      req.user.country = country.trim().slice(0, 80);
-    }
+        if (typeof country === "string") {
+          updates.country = country.trim().slice(0, 80);
+        }
 
-    if (typeof city === "string") {
-      req.user.city = city.trim().slice(0, 80);
-    }
+        if (typeof city === "string") {
+          updates.city = city.trim().slice(0, 80);
+        }
 
-    if (
-      typeof avatarColor === "string" &&
-      /^#[0-9a-fA-F]{6}$/.test(avatarColor)
-    ) {
-      req.user.avatarColor = avatarColor;
-    }
+        if (
+          typeof avatarColor === "string" &&
+          /^#[0-9a-fA-F]{6}$/.test(avatarColor)
+        ) {
+          updates.avatarColor = avatarColor;
+        }
 
-    if (preferences && typeof preferences === "object") {
-      req.user.preferences = {
-        ...req.user.preferences,
-        ...preferences,
-      };
-    }
+        if (req.body.preferences) {
+          let preferences = req.body.preferences;
 
-    saveDb();
+          if (typeof preferences === "string") {
+            preferences = JSON.parse(preferences);
+          }
 
-    recordActivity(req, {
-      action: "PROFILE_UPDATED",
-      category: "profile",
-      description: `${req.user.name} updated their profile.`,
-      metadata: {
-        nameChanged: previousName !== req.user.name,
-      },
-    });
+          if (
+            preferences &&
+            typeof preferences === "object" &&
+            !Array.isArray(preferences)
+          ) {
+            const allowedPreferences = {};
 
-    res.json({
-      user: sanitizeUser(req.user),
-    });
-  });
+            if (typeof preferences.topic === "string") {
+              allowedPreferences.topic = preferences.topic;
+            }
 
-  router.patch("/users/password", requireAuth, requireUserOnly, (req, res) => {
-    const { currentPassword, newPassword } = req.body || {};
+            if (typeof preferences.showOnlineStatus === "boolean") {
+              allowedPreferences.showOnlineStatus =
+                preferences.showOnlineStatus;
+            }
 
-    if (
-      !verifyPassword(
-        String(currentPassword || ""),
-        req.user.passwordHash
-      )
-    ) {
-      return res.status(400).json({
-        error: "Current password is incorrect.",
+            if (typeof preferences.allowTypingIndicator === "boolean") {
+              allowedPreferences.allowTypingIndicator =
+                preferences.allowTypingIndicator;
+            }
+
+            for (const [key, value] of Object.entries(allowedPreferences)) {
+              updates[`preferences.${key}`] = value;
+            }
+          }
+        }
+
+        if (req.file) {
+          updates.avatarUrl =
+            `/uploads/profiles/${req.file.filename}`;
+          updates.avatar = null;
+        } else if (typeof avatar === "string" && avatar.trim()) {
+          updates.avatar = avatar.trim();
+          updates.avatarUrl = null;
+        }
+
+        const updatedUser = await User.findOneAndUpdate(
+          { id: req.user.id },
+          { $set: updates },
+          { new: true, runValidators: true }
+        ).lean();
+
+        await recordActivity(req, {
+          action: "PROFILE_UPDATED",
+          category: "profile",
+          description:
+            `${updatedUser.name} updated their profile.`,
+          metadata: {
+            nameChanged: previousName !== updatedUser.name,
+          },
+        });
+
+        return res.json({ user: sanitizeUser(updatedUser) });
+      } catch (error) {
+        console.error("Profile update error:", error);
+
+        return res.status(500).json({
+          error: "Unable to update profile. Please try again.",
+        });
+      }
+    })
+  );
+
+  // ==================== Change Password ====================
+
+  router.patch(
+    "/users/password",
+    requireAuth,
+    requireUserOnly,
+    asyncHandler(async (req, res) => {
+      if (isDemoAccount(req.user)) {
+        return res.status(403).json(
+          demoAccountError("change their password")
+        );
+      }
+
+      const { currentPassword, newPassword } = req.body || {};
+
+      const userWithPassword = await User.findOne({ id: req.user.id })
+        .select("+passwordHash")
+        .lean();
+
+      if (!userWithPassword?.passwordHash) {
+        return res.status(400).json({
+          error:
+            "Google accounts sign in via Google and do not have a local password.",
+        });
+      }
+
+      if (
+        !verifyPassword(
+          String(currentPassword || ""),
+          userWithPassword.passwordHash
+        )
+      ) {
+        return res.status(400).json({
+          error: "Current password is incorrect.",
+        });
+      }
+
+      if (String(newPassword || "").length < 6) {
+        return res.status(400).json({
+          error: "New password must be at least 6 characters.",
+        });
+      }
+
+      await User.updateOne(
+        { id: req.user.id },
+        { $set: { passwordHash: hashPassword(newPassword) } }
+      );
+
+      await ResetToken.deleteOne({ email: req.user.email });
+
+      await recordActivity(req, {
+        action: "PASSWORD_CHANGED",
+        category: "authentication",
+        description: "The user changed their account password.",
       });
-    }
 
-    if (String(newPassword || "").length < 6) {
-      return res.status(400).json({
-        error: "New password must be at least 6 characters.",
+      return res.json({
+        message: "Password updated successfully.",
       });
-    }
-
-    req.user.passwordHash = hashPassword(newPassword);
-
-    saveDb();
-
-    recordActivity(req, {
-      action: "PASSWORD_CHANGED",
-      category: "authentication",
-      description: "The user changed their account password.",
-    });
-
-    res.json({
-      message: "Password updated successfully.",
-    });
-  });
+    })
+  );
 
   // ==================== Blocking ====================
 
-  router.get("/users/blocked", requireAuth, requireUserOnly, (req, res) => {
-    const blocked = (req.user.blockedUsers || [])
-      .map((id) => db.users.find((u) => u.id === id))
-      .filter(Boolean)
-      .map((u) => ({
-        id: u.id,
-        name: u.name,
-        avatarColor: u.avatarColor,
-      }));
+  router.get(
+    "/users/blocked",
+    requireAuth,
+    requireUserOnly,
+    asyncHandler(async (req, res) => {
+      const ids = req.user.blockedUsers || [];
 
-    res.json({ blocked });
-  });
+      const blockedUsers = await User.find({
+        id: { $in: ids },
+        status: "active",
+      })
+        .select("id name avatarColor")
+        .lean();
 
-  router.post("/users/block", requireAuth, requireUserOnly, (req, res) => {
-    const targetId = req.body?.targetUserId;
-
-    if (
-      !targetId ||
-      targetId === req.user.id ||
-      targetId === "blinkbot"
-    ) {
-      return res.status(400).json({
-        error: "Invalid user to block.",
+      return res.json({
+        blocked: blockedUsers.map((user) => ({
+          id: user.id,
+          name: user.name,
+          avatarColor: user.avatarColor,
+        })),
       });
-    }
+    })
+  );
 
-    const target = db.users.find((u) => u.id === targetId);
+  router.post(
+    "/users/block",
+    requireAuth,
+    requireUserOnly,
+    asyncHandler(async (req, res) => {
+      const targetId = req.body?.targetUserId;
 
-    if (!target || target.role === "admin") {
-      return res.status(404).json({
-        error: "User not found.",
-      });
-    }
+      if (
+        !targetId ||
+        targetId === req.user.id ||
+        targetId === "blinkbot"
+      ) {
+        return res.status(400).json({
+          error: "Invalid user to block.",
+        });
+      }
 
-    if (!req.user.blockedUsers.includes(targetId)) {
-      req.user.blockedUsers.push(targetId);
-      saveDb();
+      const target = await User.findOne({
+        id: targetId,
+        status: "active",
+      }).lean();
 
-      recordActivity(req, {
-        action: "USER_BLOCKED",
-        category: "safety",
-        description: `${req.user.name} blocked ${target.name}.`,
-        targetUserId: target.id,
-        targetUserName: target.name,
-      });
-    }
+      if (!target || target.role === "admin") {
+        return res.status(404).json({ error: "User not found." });
+      }
 
-    res.json({
-      user: sanitizeUser(req.user),
-    });
-  });
+      const alreadyBlocked = (req.user.blockedUsers || []).includes(targetId);
+
+      if (!alreadyBlocked) {
+        await User.updateOne(
+          { id: req.user.id },
+          { $addToSet: { blockedUsers: targetId } }
+        );
+
+        await Friendship.deleteMany({
+          $or: [
+            { userIds: { $all: [req.user.id, targetId] } },
+            { user1Id: req.user.id, user2Id: targetId },
+            { user1Id: targetId, user2Id: req.user.id },
+          ],
+        });
+
+        await FriendRequest.updateMany(
+          {
+            status: "pending",
+            $or: [
+              { senderId: req.user.id, recipientId: targetId },
+              { senderId: targetId, recipientId: req.user.id },
+            ],
+          },
+          { $set: { status: "cancelled", updatedAt: now() } }
+        );
+
+        await recordActivity(req, {
+          action: "USER_BLOCKED",
+          category: "safety",
+          description: `${req.user.name} blocked ${target.name}.`,
+          targetUserId: target.id,
+          targetUserName: target.name,
+        });
+      }
+
+      const updatedUser = await User.findOne({ id: req.user.id }).lean();
+
+      return res.json({ user: sanitizeUser(updatedUser) });
+    })
+  );
 
   router.delete(
     "/users/block/:targetId",
     requireAuth,
     requireUserOnly,
-    (req, res) => {
+    asyncHandler(async (req, res) => {
       const targetId = req.params.targetId;
       const wasBlocked = (req.user.blockedUsers || []).includes(targetId);
-      const target = db.users.find((u) => u.id === targetId);
 
-      req.user.blockedUsers = (req.user.blockedUsers || []).filter(
-        (id) => id !== targetId
+      const target = await User.findOne({ id: targetId }).lean();
+
+      await User.updateOne(
+        { id: req.user.id },
+        { $pull: { blockedUsers: targetId } }
       );
 
-      saveDb();
-
       if (wasBlocked) {
-        recordActivity(req, {
+        await recordActivity(req, {
           action: "USER_UNBLOCKED",
           category: "safety",
           description: `A user was unblocked by ${req.user.name}.`,
@@ -508,47 +1307,59 @@ export function createRouter() {
         });
       }
 
-      res.json({
-        user: sanitizeUser(req.user),
-      });
-    }
+      const updatedUser = await User.findOne({ id: req.user.id }).lean();
+
+      return res.json({ user: sanitizeUser(updatedUser) });
+    })
   );
+
+  // ==================== Account Deletion (Soft Delete) ====================
 
   router.delete(
     "/users/account",
     requireAuth,
     requireUserOnly,
-    (req, res) => {
+    asyncHandler(async (req, res) => {
+      if (isDemoAccount(req.user)) {
+        return res.status(403).json(
+          demoAccountError("delete their account")
+        );
+      }
+
       if (req.user.role === "admin") {
-        return res.status(400).json({
-          error: "Primary admin account cannot be deleted here.",
+        return res.status(403).json({
+          error: "Admin accounts cannot be deleted.",
         });
       }
 
-      const deletedUser = {
-        id: req.user.id,
-        name: req.user.name,
-        email: req.user.email,
-        role: req.user.role,
-      };
+      if (req.user.status !== "active") {
+        return res.status(400).json({
+          error: "This account is not active.",
+        });
+      }
 
-      // Record the event before deleting the account.
-      recordActivity(req, {
+      await User.updateOne(
+        { id: req.user.id },
+        { $set: { status: "deleted", deletedAt: now() } }
+      );
+
+      disconnectUser(req.user.id, "account_deleted");
+      await ResetToken.deleteOne({ email: req.user.email });
+
+      await recordActivity(req, {
         action: "ACCOUNT_DELETED",
         category: "account",
-        description: `${deletedUser.name} deleted their account.`,
-        targetUserId: deletedUser.id,
-        targetUserName: deletedUser.name,
+        description: `${req.user.name} deleted their account.`,
+        targetUserId: req.user.id,
+        targetUserName: req.user.name,
+        metadata: { deletionType: "soft_delete" },
       });
 
-      db.users = db.users.filter((u) => u.id !== req.user.id);
-
-      saveDb();
-
-      res.json({
-        message: "Account deleted.",
+      return res.json({
+        success: true,
+        message: "Your account has been deleted successfully.",
       });
-    }
+    })
   );
 
   // ==================== User Directory ====================
@@ -557,27 +1368,537 @@ export function createRouter() {
     "/users/directory",
     requireAuth,
     requireUserOnly,
-    (req, res) => {
-      const list = db.users
-        .filter(
-          (u) =>
-            u.id !== req.user.id &&
-            u.role !== "admin" &&
-            u.status === "active"
-        )
-        .map((u) => ({
-          id: u.id,
-          name: u.name,
-          country: u.country || "",
-          city: u.city || "",
-          bio: u.bio || "",
-          avatarColor: u.avatarColor,
-          topic: u.preferences?.topic || "Any",
-          online: runtimeState.onlineUsers.has(u.id),
-        }));
+    asyncHandler(async (req, res) => {
+      const myId = req.user.id;
 
-      res.json({ users: list });
+      const [users, friendships, requests] = await Promise.all([
+        User.find({
+          id: { $ne: myId },
+          role: { $ne: "admin" },
+          status: "active",
+          blockedUsers: { $ne: myId },
+        }).lean(),
+        Friendship.find({
+          $or: [
+            { userIds: myId },
+            { user1Id: myId },
+            { user2Id: myId },
+          ],
+        }).lean(),
+        FriendRequest.find({
+          status: "pending",
+          $or: [
+            { senderId: myId },
+            { recipientId: myId },
+          ],
+        }).lean(),
+      ]);
+
+      const myBlocked = req.user.blockedUsers || [];
+      const list = users
+        .filter((user) => !myBlocked.includes(user.id))
+        .map((user) => {
+          const friendship = friendships.find((f) =>
+            Array.isArray(f.userIds)
+              ? f.userIds.includes(myId) && f.userIds.includes(user.id)
+              : (
+                (f.user1Id === myId && f.user2Id === user.id) ||
+                (f.user1Id === user.id && f.user2Id === myId)
+              )
+          );
+
+          const sentRequest = requests.find(
+            (r) =>
+              r.senderId === myId &&
+              r.recipientId === user.id
+          );
+
+          const receivedRequest = requests.find(
+            (r) =>
+              r.senderId === user.id &&
+              r.recipientId === myId
+          );
+
+          return {
+            id: user.id,
+            name: user.name,
+            country: user.country || "",
+            city: user.city || "",
+            bio: user.bio || "",
+            avatar: user.avatar || null,
+            avatarUrl: user.avatarUrl || null,
+            avatarColor: user.avatarColor,
+            topic: user.preferences?.topic || "Any",
+            online: runtimeState.onlineUsers.has(user.id),
+            friendStatus: friendship
+              ? "friends"
+              : sentRequest
+                ? "request_sent"
+                : receivedRequest
+                  ? "request_received"
+                  : "none",
+          };
+        });
+
+      return res.json({ users: list });
+    })
+  );
+
+  // ==================== Friends ====================
+
+  router.get(
+    "/friends/my-code",
+    requireAuth,
+    requireUserOnly,
+    (req, res) => {
+      res.json({ friendCode: req.user.friendCode || null });
     }
+  );
+
+  router.get(
+    "/friends/find/:friendCode",
+    requireAuth,
+    requireUserOnly,
+    asyncHandler(async (req, res) => {
+      const friendCode = String(
+        req.params.friendCode || ""
+      ).trim().toUpperCase();
+
+      if (!/^BM-[A-HJ-NP-Z2-9]{6}$/.test(friendCode)) {
+        return res.status(400).json({
+          error: "Please enter a valid BlinkMeet Friend ID.",
+        });
+      }
+
+      const foundUser = await User.findOne({
+        friendCode,
+        role: { $ne: "admin" },
+        status: "active",
+      }).lean();
+
+      if (!foundUser || foundUser.id === req.user.id) {
+        return res.status(404).json({
+          error: "No matching user found. Check the Friend ID.",
+        });
+      }
+
+      if (hasBlockedEither(req.user, foundUser)) {
+        return res.status(404).json({
+          error: "No matching user found. Check the Friend ID.",
+        });
+      }
+
+      const [friendship, sentRequest, receivedRequest] =
+        await Promise.all([
+          areFriends(req.user.id, foundUser.id),
+          FriendRequest.exists({
+            senderId: req.user.id,
+            recipientId: foundUser.id,
+            status: "pending",
+          }),
+          FriendRequest.exists({
+            senderId: foundUser.id,
+            recipientId: req.user.id,
+            status: "pending",
+          }),
+        ]);
+
+      return res.json({
+        user: getFriendProfile(foundUser),
+        friendStatus: friendship
+          ? "friends"
+          : sentRequest
+            ? "request_sent"
+            : receivedRequest
+              ? "request_received"
+              : "none",
+      });
+    })
+  );
+
+  router.get(
+    "/friends",
+    requireAuth,
+    requireUserOnly,
+    asyncHandler(async (req, res) => {
+      const friendships = await Friendship.find({
+        $or: [
+          { userIds: req.user.id },
+          { user1Id: req.user.id },
+          { user2Id: req.user.id },
+        ],
+      }).lean();
+
+      const friendIds = friendships.map((friendship) => {
+        if (Array.isArray(friendship.userIds)) {
+          return friendship.userIds.find((id) => id !== req.user.id);
+        }
+
+        return friendship.user1Id === req.user.id
+          ? friendship.user2Id
+          : friendship.user1Id;
+      }).filter(Boolean);
+
+      const users = await User.find({
+        id: { $in: friendIds },
+        role: { $ne: "admin" },
+        status: "active",
+      }).lean();
+
+      const userMap = new Map(users.map((user) => [user.id, user]));
+
+      const friends = friendships.map((friendship) => {
+        const friendId = Array.isArray(friendship.userIds)
+          ? friendship.userIds.find((id) => id !== req.user.id)
+          : friendship.user1Id === req.user.id
+            ? friendship.user2Id
+            : friendship.user1Id;
+
+        const friend = userMap.get(friendId);
+
+        if (!friend || hasBlockedEither(req.user, friend)) return null;
+
+        return {
+          friendshipId: friendship.id,
+          ...getFriendProfile(friend),
+          friendsSince: friendship.createdAt,
+        };
+      }).filter(Boolean);
+
+      return res.json({ friends });
+    })
+  );
+
+  router.get(
+    "/friends/requests",
+    requireAuth,
+    requireUserOnly,
+    asyncHandler(async (req, res) => {
+      const requests = await FriendRequest.find({
+        status: "pending",
+        $or: [
+          { senderId: req.user.id },
+          { recipientId: req.user.id },
+        ],
+      }).sort({ createdAt: -1 }).lean();
+
+      const otherIds = requests.map((request) =>
+        request.senderId === req.user.id
+          ? request.recipientId
+          : request.senderId
+      );
+
+      const users = await User.find({
+        id: { $in: otherIds },
+        status: "active",
+        role: { $ne: "admin" },
+      }).lean();
+
+      const userMap = new Map(users.map((user) => [user.id, user]));
+      const incoming = [];
+      const outgoing = [];
+
+      for (const request of requests) {
+        const otherId = request.senderId === req.user.id
+          ? request.recipientId
+          : request.senderId;
+
+        const otherUser = userMap.get(otherId);
+
+        if (!otherUser || hasBlockedEither(req.user, otherUser)) {
+          continue;
+        }
+
+        const item = {
+          ...request,
+          user: getFriendProfile(otherUser),
+        };
+
+        if (request.recipientId === req.user.id) {
+          incoming.push(item);
+        } else {
+          outgoing.push(item);
+        }
+      }
+
+      return res.json({ incoming, outgoing });
+    })
+  );
+
+  router.post(
+    "/friends/requests",
+    requireAuth,
+    requireUserOnly,
+    asyncHandler(async (req, res) => {
+      const recipientId = String(req.body?.recipientId || "");
+
+      if (!recipientId || recipientId === req.user.id) {
+        return res.status(400).json({
+          error: "Invalid friend request recipient.",
+        });
+      }
+
+      const recipient = await User.findOne({
+        id: recipientId,
+        role: { $ne: "admin" },
+        status: "active",
+      }).lean();
+
+      if (!recipient) {
+        return res.status(404).json({ error: "User not found." });
+      }
+
+      if (hasBlockedEither(req.user, recipient)) {
+        return res.status(403).json({
+          error: "You cannot send a friend request to this user.",
+        });
+      }
+
+      if (await areFriends(req.user.id, recipientId)) {
+        return res.status(409).json({
+          error: "You are already friends.",
+        });
+      }
+
+      const existingRequest = await FriendRequest.findOne({
+        status: "pending",
+        $or: [
+          { senderId: req.user.id, recipientId },
+          { senderId: recipientId, recipientId: req.user.id },
+        ],
+      }).lean();
+
+      if (existingRequest) {
+        return res.status(409).json({
+          error:
+            existingRequest.senderId === req.user.id
+              ? "Friend request already sent."
+              : "This user has already sent you a request. Check your incoming requests.",
+        });
+      }
+
+      const createdAt = now();
+
+      const request = {
+        id: makeId("friend"),
+        senderId: req.user.id,
+        recipientId,
+        status: "pending",
+        createdAt,
+        updatedAt: createdAt,
+      };
+
+      await FriendRequest.create(request);
+
+      await createNotification({
+        userId: recipientId,
+        type: "friend_request",
+        title: "New Friend Request",
+        body: `${req.user.name} sent you a friend request.`,
+        link: "/friend-requests",
+        createdAt,
+      });
+
+      await recordActivity(req, {
+        action: "FRIEND_REQUEST_SENT",
+        category: "friends",
+        description:
+          `${req.user.name} sent a friend request to ${recipient.name}.`,
+        targetUserId: recipient.id,
+        targetUserName: recipient.name,
+        metadata: { requestId: request.id },
+      });
+
+      return res.status(201).json({
+        message: "Friend request sent successfully.",
+        request,
+      });
+    })
+  );
+
+  router.patch(
+    "/friends/requests/:id/accept",
+    requireAuth,
+    requireUserOnly,
+    asyncHandler(async (req, res) => {
+      const request = await FriendRequest.findOne({
+        id: req.params.id,
+        recipientId: req.user.id,
+        status: "pending",
+      }).lean();
+
+      if (!request) {
+        return res.status(404).json({
+          error: "Friend request not found.",
+        });
+      }
+
+      const sender = await User.findOne({
+        id: request.senderId,
+        status: "active",
+        role: { $ne: "admin" },
+      }).lean();
+
+      if (!sender) {
+        return res.status(404).json({
+          error: "The requesting user is no longer available.",
+        });
+      }
+
+      if (hasBlockedEither(req.user, sender)) {
+        return res.status(403).json({
+          error: "This friend request cannot be accepted.",
+        });
+      }
+
+      const updatedAt = now();
+
+      await FriendRequest.updateOne(
+        { id: request.id, status: "pending" },
+        { $set: { status: "accepted", updatedAt } }
+      );
+
+      if (!(await areFriends(req.user.id, sender.id))) {
+        await Friendship.create({
+          id: makeId("friends"),
+          userIds: [req.user.id, sender.id],
+          createdAt: updatedAt,
+        });
+      }
+
+      await createNotification({
+        userId: sender.id,
+        type: "friend_accepted",
+        title: "Friend Request Accepted",
+        body: `${req.user.name} accepted your friend request.`,
+        link: "/friends",
+        createdAt: updatedAt,
+      });
+
+      await recordActivity(req, {
+        action: "FRIEND_REQUEST_ACCEPTED",
+        category: "friends",
+        description:
+          `${req.user.name} accepted ${sender.name}'s friend request.`,
+        targetUserId: sender.id,
+        targetUserName: sender.name,
+        metadata: { requestId: request.id },
+      });
+
+      return res.json({
+        message: "Friend request accepted.",
+        friend: getFriendProfile(sender),
+      });
+    })
+  );
+
+  router.patch(
+    "/friends/requests/:id/reject",
+    requireAuth,
+    requireUserOnly,
+    asyncHandler(async (req, res) => {
+      const request = await FriendRequest.findOne({
+        id: req.params.id,
+        recipientId: req.user.id,
+        status: "pending",
+      }).lean();
+
+      if (!request) {
+        return res.status(404).json({
+          error: "Friend request not found.",
+        });
+      }
+
+      await FriendRequest.updateOne(
+        { id: request.id },
+        { $set: { status: "rejected", updatedAt: now() } }
+      );
+
+      const sender = await User.findOne({
+        id: request.senderId,
+      }).lean();
+
+      await recordActivity(req, {
+        action: "FRIEND_REQUEST_REJECTED",
+        category: "friends",
+        description: `${req.user.name} rejected a friend request.`,
+        targetUserId: sender?.id || request.senderId,
+        targetUserName: sender?.name || "Unknown user",
+        metadata: { requestId: request.id },
+      });
+
+      return res.json({ message: "Friend request rejected." });
+    })
+  );
+
+  router.delete(
+    "/friends/requests/:id",
+    requireAuth,
+    requireUserOnly,
+    asyncHandler(async (req, res) => {
+      const request = await FriendRequest.findOne({
+        id: req.params.id,
+        senderId: req.user.id,
+        status: "pending",
+      }).lean();
+
+      if (!request) {
+        return res.status(404).json({
+          error: "Friend request not found.",
+        });
+      }
+
+      await FriendRequest.updateOne(
+        { id: request.id },
+        { $set: { status: "cancelled", updatedAt: now() } }
+      );
+
+      await recordActivity(req, {
+        action: "FRIEND_REQUEST_CANCELLED",
+        category: "friends",
+        description: `${req.user.name} cancelled a friend request.`,
+        targetUserId: request.recipientId,
+      });
+
+      return res.json({ message: "Friend request cancelled." });
+    })
+  );
+
+  router.delete(
+    "/friends/:friendId",
+    requireAuth,
+    requireUserOnly,
+    asyncHandler(async (req, res) => {
+      const friendId = req.params.friendId;
+
+      const friendship = await Friendship.findOne({
+        $or: [
+          { userIds: { $all: [req.user.id, friendId] } },
+          { user1Id: req.user.id, user2Id: friendId },
+          { user1Id: friendId, user2Id: req.user.id },
+        ],
+      }).lean();
+
+      if (!friendship) {
+        return res.status(404).json({
+          error: "Friendship not found.",
+        });
+      }
+
+      await Friendship.deleteOne({ id: friendship.id });
+
+      const friend = await User.findOne({ id: friendId }).lean();
+
+      await recordActivity(req, {
+        action: "FRIEND_REMOVED",
+        category: "friends",
+        description: `${req.user.name} removed a friend.`,
+        targetUserId: friendId,
+        targetUserName: friend?.name || "Unknown user",
+      });
+
+      return res.json({ message: "Friend removed successfully." });
+    })
   );
 
   // ==================== Notifications ====================
@@ -586,47 +1907,40 @@ export function createRouter() {
     "/notifications",
     requireAuth,
     requireUserOnly,
-    (req, res) => {
-      const items = (db.notifications || []).filter(
-        (n) => n.userId === req.user.id
-      );
+    asyncHandler(async (req, res) => {
+      const items = await Notification.find({
+        userId: req.user.id,
+      }).sort({ createdAt: -1 }).lean();
 
-      res.json({
+      return res.json({
         notifications: items,
-        unreadCount: items.filter((n) => !n.read).length,
+        unreadCount: items.filter((item) => !item.read).length,
       });
-    }
+    })
   );
 
   router.patch(
     "/notifications/read-all",
     requireAuth,
     requireUserOnly,
-    (req, res) => {
-      let updatedCount = 0;
+    asyncHandler(async (req, res) => {
+      const result = await Notification.updateMany(
+        { userId: req.user.id, read: false },
+        { $set: { read: true } }
+      );
 
-      for (const notification of db.notifications || []) {
-        if (notification.userId === req.user.id && !notification.read) {
-          notification.read = true;
-          updatedCount += 1;
-        }
-      }
-
-      saveDb();
-
-      if (updatedCount > 0) {
-        recordActivity(req, {
+      if (result.modifiedCount > 0) {
+        await recordActivity(req, {
           action: "NOTIFICATIONS_MARKED_READ",
           category: "notifications",
-          description: `${req.user.name} marked notifications as read.`,
-          metadata: {
-            updatedCount,
-          },
+          description:
+            `${req.user.name} marked notifications as read.`,
+          metadata: { updatedCount: result.modifiedCount },
         });
       }
 
-      res.json({ ok: true });
-    }
+      return res.json({ ok: true });
+    })
   );
 
   // ==================== Profile Views ====================
@@ -635,42 +1949,56 @@ export function createRouter() {
     "/profile-views",
     requireAuth,
     requireUserOnly,
-    (req, res) => {
-      const views = (db.profileViews || [])
-        .filter((v) => v.viewedUserId === req.user.id)
-        .map((v) => {
-          const viewer = db.users.find((u) => u.id === v.viewerId);
+    asyncHandler(async (req, res) => {
+      const views = await ProfileView.find({
+        viewedUserId: req.user.id,
+      }).sort({ createdAt: -1 }).lean();
 
-          if (!viewer) return null;
+      const viewerIds = [...new Set(views.map((view) => view.viewerId))];
 
-          return {
-            id: v.id,
-            createdAt: v.createdAt,
-            viewer: {
-              id: viewer.id,
-              name: viewer.name,
-              country: viewer.country || "",
-              city: viewer.city || "",
-              bio: viewer.bio || "",
-              avatarColor: viewer.avatarColor,
-              online: runtimeState.onlineUsers.has(viewer.id),
-            },
-          };
-        })
-        .filter(Boolean);
+      const viewers = await User.find({
+        id: { $in: viewerIds },
+        status: "active",
+      }).lean();
 
-      res.json({ views });
-    }
+      const viewerMap = new Map(viewers.map((user) => [user.id, user]));
+
+      const result = views.map((view) => {
+        const viewer = viewerMap.get(view.viewerId);
+
+        if (!viewer) return null;
+
+        return {
+          id: view.id,
+          createdAt: view.createdAt,
+          viewer: {
+            id: viewer.id,
+            name: viewer.name,
+            country: viewer.country || "",
+            city: viewer.city || "",
+            bio: viewer.bio || "",
+            avatarColor: viewer.avatarColor,
+            avatar: viewer.avatar || null,
+            avatarUrl: viewer.avatarUrl || null,
+            online: runtimeState.onlineUsers.has(viewer.id),
+          },
+        };
+      }).filter(Boolean);
+
+      return res.json({ views: result });
+    })
   );
 
   router.post(
     "/profile-views/:targetId",
     requireAuth,
     requireUserOnly,
-    (req, res) => {
-      const target = db.users.find(
-        (u) => u.id === req.params.targetId && u.role !== "admin"
-      );
+    asyncHandler(async (req, res) => {
+      const target = await User.findOne({
+        id: req.params.targetId,
+        role: { $ne: "admin" },
+        status: "active",
+      }).lean();
 
       if (!target || target.id === req.user.id) {
         return res.status(400).json({
@@ -678,303 +2006,322 @@ export function createRouter() {
         });
       }
 
-      const existingRecent = (db.profileViews || []).find(
-        (v) =>
-          v.viewedUserId === target.id &&
-          v.viewerId === req.user.id
-      );
+      const createdAt = now();
 
-      const now = new Date().toISOString();
-
-      if (existingRecent) {
-        existingRecent.createdAt = now;
-      } else {
-        db.profileViews.unshift({
-          id: `view-${crypto.randomUUID().slice(0, 8)}`,
+      await ProfileView.findOneAndUpdate(
+        {
           viewedUserId: target.id,
           viewerId: req.user.id,
-          createdAt: now,
-        });
-      }
+        },
+        {
+          $set: { createdAt },
+          $setOnInsert: {
+            id: makeId("view"),
+            viewedUserId: target.id,
+            viewerId: req.user.id,
+          },
+        },
+        { upsert: true, new: true }
+      );
 
       const loc = [req.user.city, req.user.country]
         .filter(Boolean)
         .join(", ");
 
-      db.notifications.unshift({
-        id: `notif-${crypto.randomUUID().slice(0, 8)}`,
+      await createNotification({
         userId: target.id,
         type: "profile_view",
         title: "Profile Viewed",
-        body: `${req.user.name}${loc ? ` (${loc})` : ""} viewed your profile.`,
+        body:
+          `${req.user.name}${loc ? ` (${loc})` : ""} viewed your profile.`,
         link: "/profile-views",
-        read: false,
-        createdAt: now,
+        createdAt,
       });
 
-      saveDb();
-
-      recordActivity(req, {
+      await recordActivity(req, {
         action: "PROFILE_VIEWED",
         category: "profile",
-        description: `${req.user.name} viewed ${target.name}'s profile.`,
+        description:
+          `${req.user.name} viewed ${target.name}'s profile.`,
         targetUserId: target.id,
         targetUserName: target.name,
       });
 
-      res.json({ ok: true });
-    }
+      return res.json({ ok: true });
+    })
   );
 
   // ==================== Direct Messages ====================
 
-  router.get("/messages", requireAuth, requireUserOnly, (req, res) => {
-    const myId = req.user.id;
+  router.get(
+    "/messages",
+    requireAuth,
+    requireUserOnly,
+    asyncHandler(async (req, res) => {
+      const myId = req.user.id;
 
-    const allMine = (db.directMessages || []).filter(
-      (m) => m.senderId === myId || m.recipientId === myId
-    );
+      const allMine = await DirectMessage.find({
+        $or: [
+          { senderId: myId },
+          { recipientId: myId },
+        ],
+      }).sort({ createdAt: 1 }).lean();
 
-    const peers = db.users
-      .filter(
-        (u) =>
-          u.id !== myId &&
-          u.role !== "admin" &&
-          u.status === "active"
-      )
-      .map((u) => {
-        const thread = allMine.filter(
-          (m) => m.senderId === u.id || m.recipientId === u.id
-        );
+      const peers = await User.find({
+        id: { $ne: myId },
+        role: { $ne: "admin" },
+        status: "active",
+      }).lean();
 
-        const lastMsg = thread[thread.length - 1] || null;
+      const peerResults = peers
+        .filter((user) =>
+          !(req.user.blockedUsers || []).includes(user.id) &&
+          !(user.blockedUsers || []).includes(myId)
+        )
+        .map((user) => {
+          const thread = allMine.filter(
+            (message) =>
+              message.senderId === user.id ||
+              message.recipientId === user.id
+          );
 
-        const unread = thread.filter(
-          (m) => m.recipientId === myId && !m.read
-        ).length;
+          const lastMessage = thread[thread.length - 1] || null;
 
-        return {
-          id: u.id,
-          name: u.name,
-          country: u.country || "",
-          city: u.city || "",
-          avatarColor: u.avatarColor,
-          online: runtimeState.onlineUsers.has(u.id),
-          lastMessage: lastMsg,
-          unreadCount: unread,
-        };
+          const unreadCount = thread.filter(
+            (message) =>
+              message.recipientId === myId && !message.read
+          ).length;
+
+          return {
+            id: user.id,
+            name: user.name,
+            country: user.country || "",
+            city: user.city || "",
+            avatar: user.avatar || null,
+            avatarUrl: user.avatarUrl || null,
+            avatarColor: user.avatarColor,
+            online: runtimeState.onlineUsers.has(user.id),
+            lastMessage,
+            unreadCount,
+          };
+        });
+
+      const unreadTotal = allMine.filter(
+        (message) =>
+          message.recipientId === myId && !message.read
+      ).length;
+
+      return res.json({
+        peers: peerResults,
+        messages: allMine,
+        unreadTotal,
+      });
+    })
+  );
+
+  router.post(
+    "/messages",
+    requireAuth,
+    requireUserOnly,
+    asyncHandler(async (req, res) => {
+      const { recipientId, text } = req.body || {};
+
+      const cleanText = String(text || "")
+        .trim()
+        .slice(0, 1000);
+
+      if (!recipientId || !cleanText) {
+        return res.status(400).json({
+          error: "Recipient and message text are required.",
+        });
+      }
+
+      const recipient = await User.findOne({
+        id: recipientId,
+        role: { $ne: "admin" },
+        status: "active",
+      }).lean();
+
+      if (!recipient) {
+        return res.status(404).json({
+          error: "Recipient not found.",
+        });
+      }
+
+      if (hasBlockedEither(req.user, recipient)) {
+        return res.status(403).json({
+          error: "You cannot message this user.",
+        });
+      }
+
+      const msg = {
+        id: makeId("dm"),
+        senderId: req.user.id,
+        recipientId,
+        text: cleanText,
+        read: false,
+        createdAt: now(),
+      };
+
+      await DirectMessage.create(msg);
+
+      await createNotification({
+        userId: recipientId,
+        type: "message",
+        title: "New Message",
+        body: `${req.user.name}: ${cleanText.slice(0, 60)}`,
+        link: "/messages",
+        createdAt: msg.createdAt,
       });
 
-    const unreadTotal = allMine.filter(
-      (m) => m.recipientId === myId && !m.read
-    ).length;
-
-    res.json({
-      peers,
-      messages: allMine,
-      unreadTotal,
-    });
-  });
-
-  router.post("/messages", requireAuth, requireUserOnly, (req, res) => {
-    const { recipientId, text } = req.body || {};
-
-    const cleanText = String(text || "").trim().slice(0, 1000);
-
-    if (!recipientId || !cleanText) {
-      return res.status(400).json({
-        error: "Recipient and message text are required.",
+      await recordActivity(req, {
+        action: "MESSAGE_SENT",
+        category: "messages",
+        description:
+          `${req.user.name} sent a direct message to ${recipient.name}.`,
+        targetUserId: recipient.id,
+        targetUserName: recipient.name,
+        metadata: { messageId: msg.id },
       });
-    }
 
-    const recipient = db.users.find(
-      (u) =>
-        u.id === recipientId &&
-        u.role !== "admin" &&
-        u.status === "active"
-    );
-
-    if (!recipient) {
-      return res.status(404).json({
-        error: "Recipient not found.",
-      });
-    }
-
-    const msg = {
-      id: `dm-${crypto.randomUUID().slice(0, 8)}`,
-      senderId: req.user.id,
-      recipientId,
-      text: cleanText,
-      read: false,
-      createdAt: new Date().toISOString(),
-    };
-
-    db.directMessages.push(msg);
-
-    db.notifications.unshift({
-      id: `notif-${crypto.randomUUID().slice(0, 8)}`,
-      userId: recipientId,
-      type: "message",
-      title: "New Message",
-      body: `${req.user.name}: ${cleanText.slice(0, 60)}`,
-      link: "/messages",
-      read: false,
-      createdAt: msg.createdAt,
-    });
-
-    saveDb();
-
-    // Do not store private message contents in activity logs.
-    recordActivity(req, {
-      action: "MESSAGE_SENT",
-      category: "messages",
-      description: `${req.user.name} sent a direct message to ${recipient.name}.`,
-      targetUserId: recipient.id,
-      targetUserName: recipient.name,
-      metadata: {
-        messageId: msg.id,
-      },
-    });
-
-    res.status(201).json({
-      message: msg,
-    });
-  });
+      return res.status(201).json({ message: msg });
+    })
+  );
 
   router.patch(
     "/messages/read/:peerId",
     requireAuth,
     requireUserOnly,
-    (req, res) => {
-      let updatedCount = 0;
+    asyncHandler(async (req, res) => {
+      const result = await DirectMessage.updateMany(
+        {
+          recipientId: req.user.id,
+          senderId: req.params.peerId,
+          read: false,
+        },
+        { $set: { read: true } }
+      );
 
-      for (const message of db.directMessages || []) {
-        if (
-          message.recipientId === req.user.id &&
-          message.senderId === req.params.peerId &&
-          !message.read
-        ) {
-          message.read = true;
-          updatedCount += 1;
-        }
-      }
+      if (result.modifiedCount > 0) {
+        const peer = await User.findOne({
+          id: req.params.peerId,
+        }).lean();
 
-      saveDb();
-
-      if (updatedCount > 0) {
-        const peer = db.users.find(
-          (u) => u.id === req.params.peerId
-        );
-
-        recordActivity(req, {
+        await recordActivity(req, {
           action: "MESSAGES_READ",
           category: "messages",
-          description: `${req.user.name} read messages from ${peer?.name || "another user"}.`,
+          description:
+            `${req.user.name} read messages from ${peer?.name || "another user"}.`,
           targetUserId: peer?.id || req.params.peerId,
           targetUserName: peer?.name || "Unknown user",
-          metadata: {
-            messagesRead: updatedCount,
-          },
+          metadata: { messagesRead: result.modifiedCount },
         });
       }
 
-      res.json({ ok: true });
-    }
+      return res.json({ ok: true });
+    })
   );
 
   // ==================== Safety Reports ====================
 
-  router.post("/reports", requireAuth, requireUserOnly, (req, res) => {
-    const { reportedUserId, reason, details } = req.body || {};
+  router.post(
+    "/reports",
+    requireAuth,
+    requireUserOnly,
+    asyncHandler(async (req, res) => {
+      const { reportedUserId, reason, details } = req.body || {};
 
-    if (!reportedUserId || !reason) {
-      return res.status(400).json({
-        error: "Reported user and reason are required.",
+      if (!reportedUserId || !reason) {
+        return res.status(400).json({
+          error: "Reported user and reason are required.",
+        });
+      }
+
+      const reportedUser = await User.findOne({
+        id: reportedUserId,
+        role: { $ne: "admin" },
+        status: "active",
+      }).lean();
+
+      if (!reportedUser || reportedUser.id === req.user.id) {
+        return res.status(400).json({
+          error: "Invalid reported user.",
+        });
+      }
+
+      const report = {
+        id: makeId("rep", 6),
+        reporterId: req.user.id,
+        reportedUserId,
+        reason: String(reason).slice(0, 120),
+        details: String(details || "").slice(0, 500),
+        status: "open",
+        actionTaken: null,
+        createdAt: now(),
+      };
+
+      await Report.create(report);
+
+      await recordActivity(req, {
+        action: "USER_REPORTED",
+        category: "safety",
+        description:
+          `${req.user.name} submitted a report about ${reportedUser.name}.`,
+        targetUserId: reportedUser.id,
+        targetUserName: reportedUser.name,
+        metadata: {
+          reportId: report.id,
+          reason: report.reason,
+        },
       });
-    }
 
-    const reportedUser = db.users.find(
-      (u) => u.id === reportedUserId && u.role !== "admin"
-    );
-
-    if (!reportedUser || reportedUser.id === req.user.id) {
-      return res.status(400).json({
-        error: "Invalid reported user.",
-      });
-    }
-
-    const report = {
-      id: `rep-${crypto.randomUUID().slice(0, 6)}`,
-      reporterId: req.user.id,
-      reportedUserId,
-      reason: String(reason).slice(0, 120),
-      details: String(details || "").slice(0, 500),
-      status: "open",
-      actionTaken: null,
-      createdAt: new Date().toISOString(),
-    };
-
-    db.reports.unshift(report);
-
-    saveDb();
-
-    recordActivity(req, {
-      action: "USER_REPORTED",
-      category: "safety",
-      description: `${req.user.name} submitted a report about ${reportedUser.name}.`,
-      targetUserId: reportedUser.id,
-      targetUserName: reportedUser.name,
-      metadata: {
-        reportId: report.id,
-        reason: report.reason,
-      },
-    });
-
-    res.status(201).json({ report });
-  });
+      return res.status(201).json({ report });
+    })
+  );
 
   // ==================== Contact ====================
 
-  router.post("/contact", (req, res) => {
-    const { name, email, subject, message } = req.body || {};
+  router.post(
+    "/contact",
+    asyncHandler(async (req, res) => {
+      const { name, email, subject, message } = req.body || {};
 
-    if (!name || !email || !message) {
-      return res.status(400).json({
-        error: "Name, email, and message are required.",
+      if (!name || !email || !message) {
+        return res.status(400).json({
+          error: "Name, email, and message are required.",
+        });
+      }
+
+      const entry = {
+        id: makeId("msg", 6),
+        name: String(name).slice(0, 80),
+        email: String(email).slice(0, 120),
+        subject: String(subject || "General Inquiry").slice(0, 120),
+        message: String(message).slice(0, 1000),
+        createdAt: now(),
+      };
+
+      await Contact.create(entry);
+
+      await recordActivity(req, {
+        action: "CONTACT_SUBMITTED",
+        category: "support",
+        description: `${entry.name} submitted a contact inquiry.`,
+        actorName: entry.name,
+        actorEmail: entry.email,
+        actorRole: "visitor",
+        metadata: {
+          contactId: entry.id,
+          subject: entry.subject,
+        },
       });
-    }
 
-    const entry = {
-      id: `msg-${crypto.randomUUID().slice(0, 6)}`,
-      name: String(name).slice(0, 80),
-      email: String(email).slice(0, 120),
-      subject: String(subject || "General Inquiry").slice(0, 120),
-      message: String(message).slice(0, 1000),
-      createdAt: new Date().toISOString(),
-    };
-
-    db.contacts.unshift(entry);
-
-    saveDb();
-
-    recordActivity(req, {
-      action: "CONTACT_SUBMITTED",
-      category: "support",
-      description: `${entry.name} submitted a contact inquiry.`,
-      actorName: entry.name,
-      actorEmail: entry.email,
-      actorRole: "visitor",
-      metadata: {
-        contactId: entry.id,
-        subject: entry.subject,
-      },
-    });
-
-    res.status(201).json({
-      message: "Thank you! Your inquiry has been received.",
-      id: entry.id,
-    });
-  });
+      return res.status(201).json({
+        message: "Thank you! Your inquiry has been received.",
+        id: entry.id,
+      });
+    })
+  );
 
   // ==================== Admin Overview ====================
 
@@ -982,63 +2329,78 @@ export function createRouter() {
     "/admin/overview",
     requireAuth,
     requireAdmin,
-    (_req, res) => {
-      const openReports = db.reports.filter(
-        (r) => r.status === "open"
-      ).length;
+    asyncHandler(async (_req, res) => {
+      const [
+        registeredUsers,
+        activeAccounts,
+        openReports,
+        settings,
+      ] = await Promise.all([
+        User.countDocuments({}),
+        User.countDocuments({ status: "active" }),
+        Report.countDocuments({ status: "open" }),
+        getPlatformSettings(),
+      ]);
 
-      res.json({
+      return res.json({
         stats: {
-          registeredUsers: db.users.length,
-          activeAccounts: db.users.filter(
-            (u) => u.status === "active"
-          ).length,
+          registeredUsers,
+          activeAccounts,
           onlineUsers: runtimeState.onlineUsers.size,
           activeConversations: runtimeState.activeRooms.size,
           waitingInQueue: runtimeState.waitingQueue.length,
           openReports,
         },
-        settings: db.settings,
+        settings,
         activeRooms: Array.from(
           runtimeState.activeRooms.values()
-        ).map((r) => ({
-          id: r.id,
-          participantCount: r.users.length,
-          isBotRoom: Boolean(r.isBotRoom),
-          messageCount: r.messages.length,
-          createdAt: r.createdAt,
+        ).map((room) => ({
+          id: room.id,
+          participantCount: room.users.length,
+          isBotRoom: Boolean(room.isBotRoom),
+          messageCount: room.messages.length,
+          createdAt: room.createdAt,
         })),
       });
-    }
+    })
   );
 
   // ==================== Admin Users ====================
 
-  router.get("/admin/users", requireAuth, requireAdmin, (req, res) => {
-    const q = String(req.query.q || "").trim().toLowerCase();
+  router.get(
+    "/admin/users",
+    requireAuth,
+    requireAdmin,
+    asyncHandler(async (req, res) => {
+      const q = String(req.query.q || "").trim();
 
-    const users = db.users
-      .filter(
-        (u) =>
-          !q ||
-          u.name.toLowerCase().includes(q) ||
-          u.email.toLowerCase().includes(q) ||
-          (u.city || "").toLowerCase().includes(q) ||
-          (u.country || "").toLowerCase().includes(q)
-      )
-      .map((u) => ({
-        ...sanitizeUser(u),
-        online: runtimeState.onlineUsers.has(u.id),
-      }));
+      const filter = q
+        ? {
+          $or: [
+            { name: { $regex: q, $options: "i" } },
+            { email: { $regex: q, $options: "i" } },
+            { city: { $regex: q, $options: "i" } },
+            { country: { $regex: q, $options: "i" } },
+          ],
+        }
+        : {};
 
-    res.json({ users });
-  });
+      const users = await User.find(filter).lean();
+
+      return res.json({
+        users: users.map((user) => ({
+          ...sanitizeUser(user),
+          online: runtimeState.onlineUsers.has(user.id),
+        })),
+      });
+    })
+  );
 
   router.patch(
     "/admin/users/:id/status",
     requireAuth,
     requireAdmin,
-    (req, res) => {
+    asyncHandler(async (req, res) => {
       const { status } = req.body || {};
 
       if (!["active", "suspended", "banned"].includes(status)) {
@@ -1047,14 +2409,12 @@ export function createRouter() {
         });
       }
 
-      const target = db.users.find(
-        (u) => u.id === req.params.id
-      );
+      const target = await User.findOne({
+        id: req.params.id,
+      }).lean();
 
       if (!target) {
-        return res.status(404).json({
-          error: "User not found.",
-        });
+        return res.status(404).json({ error: "User not found." });
       }
 
       if (target.id === req.user.id) {
@@ -1063,22 +2423,33 @@ export function createRouter() {
         });
       }
 
-      const previousStatus = target.status;
-
-      if (previousStatus === status) {
-        return res.json({
-          user: sanitizeUser(target),
+      if (target.status === "deleted") {
+        return res.status(403).json({
+          error: "Deleted accounts cannot be changed here.",
         });
       }
 
-      target.status = status;
+      const previousStatus = target.status;
 
-      saveDb();
+      if (previousStatus === status) {
+        return res.json({ user: sanitizeUser(target) });
+      }
 
-      recordActivity(req, {
+      const updatedUser = await User.findOneAndUpdate(
+        { id: target.id },
+        { $set: { status } },
+        { new: true }
+      ).lean();
+
+      if (status !== "active") {
+        disconnectUser(target.id, `account_${status}`);
+      }
+
+      await recordActivity(req, {
         action: "ADMIN_USER_STATUS_CHANGED",
         category: "admin",
-        description: `${req.user.name} changed ${target.name}'s account status from ${previousStatus} to ${status}.`,
+        description:
+          `${req.user.name} changed ${target.name}'s account status from ${previousStatus} to ${status}.`,
         targetUserId: target.id,
         targetUserName: target.name,
         metadata: {
@@ -1087,10 +2458,8 @@ export function createRouter() {
         },
       });
 
-      res.json({
-        user: sanitizeUser(target),
-      });
-    }
+      return res.json({ user: sanitizeUser(updatedUser) });
+    })
   );
 
   // ==================== Admin Reports ====================
@@ -1099,72 +2468,93 @@ export function createRouter() {
     "/admin/reports",
     requireAuth,
     requireAdmin,
-    (_req, res) => {
-      const enriched = db.reports.map((r) => {
-        const reporter = db.users.find(
-          (u) => u.id === r.reporterId
-        );
+    asyncHandler(async (_req, res) => {
+      const reports = await Report.find({})
+        .sort({ createdAt: -1 })
+        .lean();
 
-        const reported = db.users.find(
-          (u) => u.id === r.reportedUserId
-        );
+      const ids = [
+        ...new Set(
+          reports.flatMap((report) => [
+            report.reporterId,
+            report.reportedUserId,
+          ])
+        ),
+      ];
 
-        return {
-          ...r,
-          reporterName: reporter?.name || r.reporterId,
-          reportedUserName: reported?.name || r.reportedUserId,
-        };
-      });
+      const users = await User.find({ id: { $in: ids } })
+        .select("id name")
+        .lean();
 
-      res.json({ reports: enriched });
-    }
+      const userMap = new Map(users.map((user) => [user.id, user]));
+
+      const enriched = reports.map((report) => ({
+        ...report,
+        reporterName:
+          userMap.get(report.reporterId)?.name || report.reporterId,
+        reportedUserName:
+          userMap.get(report.reportedUserId)?.name ||
+          report.reportedUserId,
+      }));
+
+      return res.json({ reports: enriched });
+    })
   );
 
   router.patch(
     "/admin/reports/:id",
     requireAuth,
     requireAdmin,
-    (req, res) => {
+    asyncHandler(async (req, res) => {
       const { status, actionTaken } = req.body || {};
 
-      const report = db.reports.find(
-        (r) => r.id === req.params.id
-      );
+      const report = await Report.findOne({
+        id: req.params.id,
+      }).lean();
 
       if (!report) {
-        return res.status(404).json({
-          error: "Report not found.",
-        });
+        return res.status(404).json({ error: "Report not found." });
       }
 
       const previousStatus = report.status;
       const previousActionTaken = report.actionTaken;
 
-      if (status) {
-        if (!["open", "reviewed", "resolved", "dismissed"].includes(status)) {
-          return res.status(400).json({
-            error: "Invalid report status.",
-          });
-        }
-
-        report.status = status;
+      if (status && ![
+        "open",
+        "reviewed",
+        "resolved",
+        "dismissed",
+      ].includes(status)) {
+        return res.status(400).json({
+          error: "Invalid report status.",
+        });
       }
+
+      const updates = {};
+
+      if (status) updates.status = status;
 
       if (typeof actionTaken === "string") {
-        report.actionTaken = actionTaken.slice(0, 500);
+        updates.actionTaken = actionTaken.slice(0, 500);
       }
 
-      saveDb();
+      const updatedReport = Object.keys(updates).length
+        ? await Report.findOneAndUpdate(
+          { id: report.id },
+          { $set: updates },
+          { new: true }
+        ).lean()
+        : report;
 
       if (
-        previousStatus !== report.status ||
-        previousActionTaken !== report.actionTaken
+        previousStatus !== updatedReport.status ||
+        previousActionTaken !== updatedReport.actionTaken
       ) {
-        const reportedUser = db.users.find(
-          (u) => u.id === report.reportedUserId
-        );
+        const reportedUser = await User.findOne({
+          id: report.reportedUserId,
+        }).lean();
 
-        recordActivity(req, {
+        await recordActivity(req, {
           action: "ADMIN_REPORT_UPDATED",
           category: "admin",
           description: `${req.user.name} updated report ${report.id}.`,
@@ -1173,14 +2563,14 @@ export function createRouter() {
           metadata: {
             reportId: report.id,
             previousStatus,
-            newStatus: report.status,
-            actionTaken: report.actionTaken,
+            newStatus: updatedReport.status,
+            actionTaken: updatedReport.actionTaken,
           },
         });
       }
 
-      res.json({ report });
-    }
+      return res.json({ report: updatedReport });
+    })
   );
 
   // ==================== Admin Settings ====================
@@ -1189,7 +2579,7 @@ export function createRouter() {
     "/admin/settings",
     requireAuth,
     requireAdmin,
-    (req, res) => {
+    asyncHandler(async (req, res) => {
       const {
         maxMessagesPerMinute,
         allowNewRegistrations,
@@ -1197,50 +2587,50 @@ export function createRouter() {
         profanityFilterEnabled,
       } = req.body || {};
 
-      const previousSettings = {
-        ...db.settings,
-      };
+      const settings = await getPlatformSettings();
+      const previousSettings = { ...settings };
+      const updates = {};
 
       if (
         typeof maxMessagesPerMinute === "number" &&
         maxMessagesPerMinute >= 5
       ) {
-        db.settings.maxMessagesPerMinute = maxMessagesPerMinute;
+        updates.maxMessagesPerMinute = maxMessagesPerMinute;
       }
 
       if (typeof allowNewRegistrations === "boolean") {
-        db.settings.allowNewRegistrations = allowNewRegistrations;
+        updates.allowNewRegistrations = allowNewRegistrations;
       }
 
       if (typeof maintenanceMode === "boolean") {
-        db.settings.maintenanceMode = maintenanceMode;
+        updates.maintenanceMode = maintenanceMode;
       }
 
       if (typeof profanityFilterEnabled === "boolean") {
-        db.settings.profanityFilterEnabled = profanityFilterEnabled;
+        updates.profanityFilterEnabled = profanityFilterEnabled;
       }
 
-      saveDb();
+      const updatedSettings = await Setting.findOneAndUpdate(
+        { key: "platform" },
+        { $set: updates },
+        { new: true, upsert: true }
+      ).lean();
 
-      const changedSettings = Object.keys(db.settings).filter(
-        (key) => previousSettings[key] !== db.settings[key]
+      const changedSettings = Object.keys(updates).filter(
+        (key) => previousSettings[key] !== updatedSettings[key]
       );
 
       if (changedSettings.length > 0) {
-        recordActivity(req, {
+        await recordActivity(req, {
           action: "ADMIN_SETTINGS_UPDATED",
           category: "admin",
           description: `${req.user.name} updated platform settings.`,
-          metadata: {
-            changedSettings,
-          },
+          metadata: { changedSettings },
         });
       }
 
-      res.json({
-        settings: db.settings,
-      });
-    }
+      return res.json({ settings: updatedSettings });
+    })
   );
 
   // ==================== Admin Activity Logs ====================
@@ -1249,12 +2639,11 @@ export function createRouter() {
     "/admin/activities",
     requireAuth,
     requireAdmin,
-    (req, res) => {
+    asyncHandler(async (req, res) => {
       const q = String(req.query.q || "").trim().toLowerCase();
       const role = String(req.query.role || "all").toLowerCase();
       const category = String(req.query.category || "all").toLowerCase();
       const status = String(req.query.status || "all").toLowerCase();
-
       const from = String(req.query.from || "");
       const to = String(req.query.to || "");
 
@@ -1268,120 +2657,72 @@ export function createRouter() {
         Math.max(1, parseInt(req.query.limit, 10) || 20)
       );
 
-      let activities = Array.isArray(db.activities)
-        ? [...db.activities]
-        : [];
+      const filter = {};
 
-      // Search by actor, target, action, or description.
+      if (role !== "all") filter.actorRole = role;
+      if (category !== "all") filter.category = category;
+      if (status !== "all") filter.status = status;
+
+      if (from || to) {
+        filter.createdAt = {};
+
+        if (from) {
+          const fromDate = new Date(`${from}T00:00:00.000Z`);
+
+          if (!Number.isNaN(fromDate.getTime())) {
+            filter.createdAt.$gte = fromDate;
+          }
+        }
+
+        if (to) {
+          const toDate = new Date(`${to}T23:59:59.999Z`);
+
+          if (!Number.isNaN(toDate.getTime())) {
+            filter.createdAt.$lte = toDate;
+          }
+        }
+
+        if (!Object.keys(filter.createdAt).length) {
+          delete filter.createdAt;
+        }
+      }
+
       if (q) {
-        activities = activities.filter((activity) => {
-          const searchableValues = [
-            activity.actorName,
-            activity.actorEmail,
-            activity.actorRole,
-            activity.action,
-            activity.category,
-            activity.description,
-            activity.targetUserName,
-            activity.targetUserId,
-          ];
-
-          return searchableValues.some(
-            (value) =>
-              value &&
-              String(value).toLowerCase().includes(q)
-          );
-        });
+        filter.$or = [
+          { actorName: { $regex: q, $options: "i" } },
+          { actorEmail: { $regex: q, $options: "i" } },
+          { actorRole: { $regex: q, $options: "i" } },
+          { action: { $regex: q, $options: "i" } },
+          { category: { $regex: q, $options: "i" } },
+          { description: { $regex: q, $options: "i" } },
+          { targetUserName: { $regex: q, $options: "i" } },
+          { targetUserId: { $regex: q, $options: "i" } },
+        ];
       }
 
-      // Role filter.
-      if (role !== "all") {
-        activities = activities.filter(
-          (activity) =>
-            String(activity.actorRole || "").toLowerCase() === role
-        );
-      }
+      const [total, activities, adminActivities, userActivities, failedActivities] =
+        await Promise.all([
+          Activity.countDocuments(filter),
+          Activity.find(filter)
+            .sort({ createdAt: -1 })
+            .skip((page - 1) * limit)
+            .limit(limit)
+            .lean(),
+          Activity.countDocuments({ ...filter, actorRole: "admin" }),
+          Activity.countDocuments({ ...filter, actorRole: "user" }),
+          Activity.countDocuments({ ...filter, status: "failed" }),
+        ]);
 
-      // Category filter.
-      if (category !== "all") {
-        activities = activities.filter(
-          (activity) =>
-            String(activity.category || "").toLowerCase() === category
-        );
-      }
-
-      // Status filter.
-      if (status !== "all") {
-        activities = activities.filter(
-          (activity) =>
-            String(activity.status || "").toLowerCase() === status
-        );
-      }
-
-      // Date range filter.
-      if (from) {
-        const fromDate = new Date(`${from}T00:00:00.000Z`);
-
-        if (!Number.isNaN(fromDate.getTime())) {
-          activities = activities.filter((activity) => {
-            const activityDate = new Date(activity.createdAt);
-            return (
-              !Number.isNaN(activityDate.getTime()) &&
-              activityDate >= fromDate
-            );
-          });
-        }
-      }
-
-      if (to) {
-        const toDate = new Date(`${to}T23:59:59.999Z`);
-
-        if (!Number.isNaN(toDate.getTime())) {
-          activities = activities.filter((activity) => {
-            const activityDate = new Date(activity.createdAt);
-            return (
-              !Number.isNaN(activityDate.getTime()) &&
-              activityDate <= toDate
-            );
-          });
-        }
-      }
-
-      // Latest activity first.
-      activities.sort(
-        (a, b) =>
-          new Date(b.createdAt).getTime() -
-          new Date(a.createdAt).getTime()
-      );
-
-      // Summary is calculated after filters but before pagination.
-      const summary = {
-        total: activities.length,
-        adminActivities: activities.filter(
-          (a) => a.actorRole === "admin"
-        ).length,
-        userActivities: activities.filter(
-          (a) => a.actorRole === "user"
-        ).length,
-        failedActivities: activities.filter(
-          (a) => a.status === "failed"
-        ).length,
-      };
-
-      const total = activities.length;
       const totalPages = Math.ceil(total / limit);
-      const startIndex = (page - 1) * limit;
 
-      const paginatedActivities = activities.slice(
-        startIndex,
-        startIndex + limit
-      );
-
-      res.json({
-        activities: paginatedActivities,
-
-        summary,
-
+      return res.json({
+        activities,
+        summary: {
+          total,
+          adminActivities,
+          userActivities,
+          failedActivities,
+        },
         pagination: {
           total,
           page,
@@ -1390,7 +2731,6 @@ export function createRouter() {
           hasNextPage: page < totalPages,
           hasPreviousPage: page > 1,
         },
-
         filters: {
           q,
           role,
@@ -1400,8 +2740,35 @@ export function createRouter() {
           to,
         },
       });
-    }
+    })
   );
+
+  // ==================== Multer Error Handler ====================
+
+  router.use((error, _req, res, next) => {
+    if (error instanceof multer.MulterError) {
+      if (error.code === "LIMIT_FILE_SIZE") {
+        return res.status(400).json({
+          error: "Profile image must be 5MB or smaller.",
+        });
+      }
+
+      return res.status(400).json({
+        error: error.message,
+      });
+    }
+
+    if (
+      error?.message ===
+      "Only JPG, PNG and WEBP images are allowed."
+    ) {
+      return res.status(400).json({
+        error: error.message,
+      });
+    }
+
+    return next(error);
+  });
 
   return router;
 }

@@ -1,25 +1,28 @@
 
 import jwt from "jsonwebtoken";
-import { db, logActivity } from "./store.js";
+import crypto from "node:crypto";
+
+import User from "./models/User.js";
+import Activity from "./models/Activity.js";
 
 const JWT_SECRET =
   process.env.JWT_SECRET || "blinkmeet-dev-secret-change-in-prod";
 
 /**
- * Safely records authentication and authorization activities.
- * Activity logging should never interrupt the authentication process.
+ * Records authentication activities in MongoDB.
  */
-function recordAuthActivity(req, details) {
+async function recordAuthActivity(req, details = {}) {
   try {
     const user = req.user || null;
 
-    logActivity({
+    await Activity.create({
+      id: crypto.randomUUID(),
       actorId: user?.id || null,
       actorName: user?.name || details.actorName || "Unknown visitor",
       actorEmail: user?.email || details.actorEmail || null,
       actorRole: user?.role || details.actorRole || "guest",
 
-      action: details.action,
+      action: details.action || "AUTH_EVENT",
       category: details.category || "security",
       description: details.description || "",
 
@@ -28,18 +31,27 @@ function recordAuthActivity(req, details) {
 
       metadata: details.metadata || {},
 
-      ipAddress: req.ip || null,
-      userAgent: req.get("user-agent") || null,
+      ipAddress: req?.ip || null,
+      userAgent: req?.get?.("user-agent") || null,
 
       status: details.status || "failed",
     });
   } catch (error) {
-    // Do not interrupt authentication if activity logging fails.
-    console.error("Authentication activity logging failed:", error.message);
+    console.error(
+      "Authentication activity logging failed:",
+      error.message
+    );
   }
 }
 
+/**
+ * Creates a JWT authentication token.
+ */
 export function signToken(user) {
+  if (!user?.id) {
+    throw new Error("Cannot create token: user ID is missing.");
+  }
+
   return jwt.sign(
     {
       sub: user.id,
@@ -47,10 +59,15 @@ export function signToken(user) {
       email: user.email,
     },
     JWT_SECRET,
-    { expiresIn: "7d" }
+    {
+      expiresIn: "7d",
+    }
   );
 }
 
+/**
+ * Verifies a JWT token.
+ */
 export function verifyToken(token) {
   return jwt.verify(token, JWT_SECRET);
 }
@@ -58,10 +75,11 @@ export function verifyToken(token) {
 /**
  * Checks whether the request has a valid authenticated user.
  */
-export function requireAuth(req, res, next) {
+export async function requireAuth(req, res, next) {
   const header = req.headers.authorization || "";
+
   const token = header.startsWith("Bearer ")
-    ? header.slice(7)
+    ? header.slice(7).trim()
     : null;
 
   if (!token) {
@@ -70,16 +88,36 @@ export function requireAuth(req, res, next) {
     });
   }
 
-  try {
-    const payload = verifyToken(token);
+  let payload;
 
-    const user = db.users.find((u) => u.id === payload.sub);
+  try {
+    payload = verifyToken(token);
+  } catch (error) {
+    await recordAuthActivity(req, {
+      action: "INVALID_AUTH_TOKEN",
+      category: "security",
+      description:
+        "A request was rejected because its authentication token was invalid or expired.",
+      status: "failed",
+    });
+
+    return res.status(401).json({
+      error: "Invalid or expired session token.",
+    });
+  }
+
+  try {
+    // Always retrieve the latest account information from MongoDB.
+    const user = await User.findOne({
+      id: payload.sub,
+    }).lean();
 
     if (!user) {
-      recordAuthActivity(req, {
+      await recordAuthActivity(req, {
         action: "AUTH_ACCOUNT_NOT_FOUND",
         category: "security",
-        description: "An authenticated request referenced an account that no longer exists.",
+        description:
+          "An authenticated request referenced an account that does not exist in MongoDB.",
         actorEmail: payload.email || null,
         actorRole: payload.role || "guest",
       });
@@ -89,34 +127,47 @@ export function requireAuth(req, res, next) {
       });
     }
 
-    if (user.status === "suspended" || user.status === "banned") {
-      recordAuthActivity(req, {
-        action: "BLOCKED_ACCOUNT_ACCESS",
+    if (user.status !== "active") {
+      const statusMessages = {
+        deleted: "Your account has been deleted.",
+        suspended: "Your account is currently suspended.",
+        banned: "Your account is currently banned.",
+      };
+
+      const actionNames = {
+        deleted: "DELETED_ACCOUNT_ACCESS_BLOCKED",
+        suspended: "SUSPENDED_ACCOUNT_ACCESS_BLOCKED",
+        banned: "BANNED_ACCOUNT_ACCESS_BLOCKED",
+      };
+
+      await recordAuthActivity(req, {
+        action:
+          actionNames[user.status] ||
+          "INACTIVE_ACCOUNT_ACCESS_BLOCKED",
         category: "security",
-        description: `A ${user.status} account attempted to access a protected resource.`,
+        description:
+          "An inactive account attempted to access a protected resource.",
         targetUserId: user.id,
         targetUserName: user.name,
         status: "blocked",
       });
 
       return res.status(403).json({
-        error: `Your account is currently ${user.status}.`,
+        error:
+          statusMessages[user.status] ||
+          "Your account is not active.",
       });
     }
 
+    // Use the database role, not the role stored in the JWT.
     req.user = user;
 
-    next();
+    return next();
   } catch (error) {
-    recordAuthActivity(req, {
-      action: "INVALID_AUTH_TOKEN",
-      category: "security",
-      description: "A request was rejected because its authentication token was invalid or expired.",
-      status: "failed",
-    });
+    console.error("Authentication error:", error.message);
 
-    return res.status(401).json({
-      error: "Invalid or expired session token.",
+    return res.status(500).json({
+      error: "Authentication service unavailable.",
     });
   }
 }
@@ -126,10 +177,11 @@ export function requireAuth(req, res, next) {
  */
 export function requireAdmin(req, res, next) {
   if (!req.user || req.user.role !== "admin") {
-    recordAuthActivity(req, {
+    void recordAuthActivity(req, {
       action: "ADMIN_ACCESS_DENIED",
       category: "security",
-      description: "A non-administrator attempted to access an administrator resource.",
+      description:
+        "A non-administrator attempted to access an administrator resource.",
       status: "blocked",
     });
 
@@ -138,7 +190,7 @@ export function requireAdmin(req, res, next) {
     });
   }
 
-  next();
+  return next();
 }
 
 /**
@@ -146,10 +198,11 @@ export function requireAdmin(req, res, next) {
  */
 export function requireUserOnly(req, res, next) {
   if (!req.user || req.user.role === "admin") {
-    recordAuthActivity(req, {
+    void recordAuthActivity(req, {
       action: "USER_PANEL_ACCESS_DENIED",
       category: "security",
-      description: "An account without standard user permissions attempted to access a user-only resource.",
+      description:
+        "An account without standard user permissions attempted to access a user-only resource.",
       status: "blocked",
     });
 
@@ -159,5 +212,5 @@ export function requireUserOnly(req, res, next) {
     });
   }
 
-  next();
+  return next();
 }

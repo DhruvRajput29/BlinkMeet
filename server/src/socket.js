@@ -1,7 +1,8 @@
-
-import crypto from "crypto";
+import crypto from "node:crypto";
 import { verifyToken } from "./auth.js";
-import { db, logActivity } from "./store.js";
+import User from "./models/User.js";
+import Setting from "./models/Setting.js";
+import Activity from "./models/Activity.js";
 
 export const runtimeState = {
   onlineUsers: new Map(),
@@ -10,6 +11,7 @@ export const runtimeState = {
   userRoom: new Map(),
   rateBuckets: new Map(),
   disconnectTimers: new Map(),
+  io: null,
 };
 
 const RECONNECT_GRACE_PERIOD = 5000;
@@ -22,48 +24,39 @@ const BOT_REPLIES = [
   "You can also test clicking 'Next' to re-queue or 'End Chat' to close this session.",
 ];
 
-/**
- * Records socket activities without interrupting real-time functionality.
- * Message contents and private chat data are never stored in activity logs.
- */
-function recordSocketActivity(socket, userId, details = {}) {
+async function recordSocketActivity(socket, userId, details = {}) {
   try {
-    const user = db.users.find((u) => u.id === userId);
+    const user = userId
+      ? await User.findOne({ id: userId }).select("id name email role").lean()
+      : null;
 
-    logActivity({
+    await Activity.create({
+      id: `activity-${crypto.randomUUID().replace(/-/g, "").slice(0, 12)}`,
       actorId: user?.id || userId || null,
-      actorName: user?.name || "Unknown user",
-      actorEmail: user?.email || null,
-      actorRole: user?.role || "user",
-
-      action: details.action,
+      actorName: user?.name || details.actorName || "Unknown user",
+      actorEmail: user?.email || details.actorEmail || null,
+      actorRole: user?.role || details.actorRole || "user",
+      action: details.action || "SOCKET_EVENT",
       category: details.category || "random_chat",
       description: details.description || "",
-
       targetUserId: details.targetUserId || null,
       targetUserName: details.targetUserName || null,
-
       metadata: details.metadata || {},
-
       ipAddress: socket?.handshake?.address || null,
       userAgent: socket?.handshake?.headers?.["user-agent"] || null,
-
       status: details.status || "success",
+      createdAt: new Date(),
     });
   } catch (error) {
     console.error("Socket activity logging failed:", error.message);
   }
 }
 
-function isBlockedBetween(userAId, userBId) {
-  const userA = db.users.find((u) => u.id === userAId);
-  const userB = db.users.find((u) => u.id === userBId);
-
+function isBlockedBetweenUsers(userA, userB) {
   if (!userA || !userB) return false;
-
   return (
-    (userA.blockedUsers || []).includes(userBId) ||
-    (userB.blockedUsers || []).includes(userAId)
+    (userA.blockedUsers || []).includes(userB.id) ||
+    (userB.blockedUsers || []).includes(userA.id)
   );
 }
 
@@ -73,17 +66,18 @@ function removeFromQueue(userId) {
   );
 }
 
-function checkRateLimit(userId) {
+async function checkRateLimit(userId) {
   const now = Date.now();
-  const limit = db.settings.maxMessagesPerMinute || 25;
+  const settings = await Setting.findOne({ key: "platform" })
+    .select("maxMessagesPerMinute")
+    .lean();
+  const limit = settings?.maxMessagesPerMinute || 25;
 
   const recent = (runtimeState.rateBuckets.get(userId) || []).filter(
     (timestamp) => now - timestamp < 60_000
   );
 
-  if (recent.length >= limit) {
-    return false;
-  }
+  if (recent.length >= limit) return false;
 
   recent.push(now);
   runtimeState.rateBuckets.set(userId, recent);
@@ -94,24 +88,27 @@ function checkRateLimit(userId) {
 /**
  * Ends an active chat room and informs the other participant.
  */
-function leaveActiveRoom(io, userId, reason = "partner_left", socket = null) {
+async function leaveActiveRoom(
+  io,
+  userId,
+  reason = "partner_left",
+  socket = null
+) {
   const roomId = runtimeState.userRoom.get(userId);
-
   if (!roomId) return;
 
   const room = runtimeState.activeRooms.get(roomId);
-
   runtimeState.userRoom.delete(userId);
 
   if (!room) return;
 
   const partnerId = room.users.find((id) => id !== userId);
+  const partner =
+    partnerId && partnerId !== "blinkbot"
+      ? await User.findOne({ id: partnerId }).select("id name").lean()
+      : null;
 
-  const partner = partnerId
-    ? db.users.find((u) => u.id === partnerId)
-    : null;
-
-  recordSocketActivity(socket, userId, {
+  await recordSocketActivity(socket, userId, {
     action: "CHAT_SESSION_ENDED",
     category: "random_chat",
     description: "A random chat session ended.",
@@ -128,10 +125,9 @@ function leaveActiveRoom(io, userId, reason = "partner_left", socket = null) {
     runtimeState.userRoom.delete(partnerId);
 
     const partnerSockets = runtimeState.onlineUsers.get(partnerId);
-
     if (partnerSockets) {
       for (const sid of partnerSockets) {
-        io.to(sid).emit("chat:ended", {
+        io?.to(sid).emit("chat:ended", {
           roomId,
           reason,
         });
@@ -143,20 +139,100 @@ function leaveActiveRoom(io, userId, reason = "partner_left", socket = null) {
 }
 
 /**
- * Matches users from the waiting queue.
+ * Immediately disconnects a user after account deletion or administrative action.
  */
-function tryMatchUsers(io) {
+export function disconnectUser(userId, reason = "account_deleted") {
+  const io = runtimeState.io;
+
+  const pendingTimer = runtimeState.disconnectTimers.get(userId);
+  if (pendingTimer) {
+    clearTimeout(pendingTimer);
+    runtimeState.disconnectTimers.delete(userId);
+  }
+
+  removeFromQueue(userId);
+  void leaveActiveRoom(io, userId, reason);
+  runtimeState.rateBuckets.delete(userId);
+
+  const userSockets = runtimeState.onlineUsers.get(userId);
+  if (userSockets) {
+    for (const socketId of userSockets) {
+      const socket = io?.sockets?.sockets?.get(socketId);
+      if (socket) {
+        socket.emit("account:deleted", {
+          message: "Your account is no longer available.",
+        });
+      }
+    }
+  }
+
+  runtimeState.onlineUsers.delete(userId);
+
+  if (io) {
+    io.emit("presence:changed", {
+      userId,
+      online: false,
+    });
+
+    io.emit("presence:count", {
+      onlineCount: runtimeState.onlineUsers.size,
+    });
+
+    if (userSockets) {
+      for (const socketId of userSockets) {
+        const socket = io.sockets.sockets.get(socketId);
+        if (socket) {
+          socket.disconnect(true);
+        }
+      }
+    }
+  }
+
+  return true;
+}
+
+/**
+ * Matches active users from the waiting queue.
+ */
+async function tryMatchUsers(io) {
+  if (runtimeState.waitingQueue.length < 2) return;
+
+  const queuedIds = [
+    ...new Set(runtimeState.waitingQueue.map((entry) => entry.userId)),
+  ];
+  const activeUsers = await User.find({
+    id: { $in: queuedIds },
+    status: "active",
+    role: { $ne: "admin" },
+  })
+    .select("id name avatarColor avatar avatarUrl blockedUsers")
+    .lean();
+
+  const userMap = new Map(activeUsers.map((u) => [u.id, u]));
+
   while (runtimeState.waitingQueue.length >= 2) {
     const first = runtimeState.waitingQueue[0];
+    const firstUser = userMap.get(first.userId);
+
+    if (!firstUser) {
+      removeFromQueue(first.userId);
+      continue;
+    }
 
     let matchIdx = -1;
 
     for (let i = 1; i < runtimeState.waitingQueue.length; i++) {
       const candidate = runtimeState.waitingQueue[i];
-
       if (candidate.userId === first.userId) continue;
 
-      if (isBlockedBetween(first.userId, candidate.userId)) continue;
+      const candidateUser = userMap.get(candidate.userId);
+      if (!candidateUser) {
+        removeFromQueue(candidate.userId);
+        i--;
+        continue;
+      }
+
+      if (isBlockedBetweenUsers(firstUser, candidateUser)) continue;
 
       const prefMatch =
         first.preference === "Any" ||
@@ -172,59 +248,54 @@ function tryMatchUsers(io) {
     if (matchIdx === -1) break;
 
     const second = runtimeState.waitingQueue[matchIdx];
+    const secondUser = userMap.get(second.userId);
 
     removeFromQueue(first.userId);
     removeFromQueue(second.userId);
 
-    const user1 = db.users.find((u) => u.id === first.userId);
-    const user2 = db.users.find((u) => u.id === second.userId);
-
-    if (!user1 || !user2) continue;
+    if (!secondUser) continue;
 
     const roomId = `room-${crypto.randomUUID().slice(0, 8)}`;
 
     const room = {
       id: roomId,
-      users: [user1.id, user2.id],
+      users: [firstUser.id, secondUser.id],
       isBotRoom: false,
       createdAt: new Date().toISOString(),
       messages: [],
     };
 
     runtimeState.activeRooms.set(roomId, room);
-    runtimeState.userRoom.set(user1.id, roomId);
-    runtimeState.userRoom.set(user2.id, roomId);
+    runtimeState.userRoom.set(firstUser.id, roomId);
+    runtimeState.userRoom.set(secondUser.id, roomId);
 
-    recordSocketActivity(null, user1.id, {
-      action: "RANDOM_CHAT_MATCHED",
-      category: "random_chat",
-      description: `Matched with ${user2.name} in Random Chat.`,
-      targetUserId: user2.id,
-      targetUserName: user2.name,
-      metadata: {
-        roomId,
-        preference: first.preference,
-      },
-    });
-
-    recordSocketActivity(null, user2.id, {
-      action: "RANDOM_CHAT_MATCHED",
-      category: "random_chat",
-      description: `Matched with ${user1.name} in Random Chat.`,
-      targetUserId: user1.id,
-      targetUserName: user1.name,
-      metadata: {
-        roomId,
-        preference: second.preference,
-      },
-    });
+    await Promise.all([
+      recordSocketActivity(null, firstUser.id, {
+        action: "RANDOM_CHAT_MATCHED",
+        category: "random_chat",
+        description: `Matched with ${secondUser.name} in Random Chat.`,
+        targetUserId: secondUser.id,
+        targetUserName: secondUser.name,
+        metadata: { roomId, preference: first.preference },
+      }),
+      recordSocketActivity(null, secondUser.id, {
+        action: "RANDOM_CHAT_MATCHED",
+        category: "random_chat",
+        description: `Matched with ${firstUser.name} in Random Chat.`,
+        targetUserId: firstUser.id,
+        targetUserName: firstUser.name,
+        metadata: { roomId, preference: second.preference },
+      }),
+    ]);
 
     io.to(first.socketId).emit("match:found", {
       roomId,
       partner: {
-        id: user2.id,
-        name: user2.name,
-        avatarColor: user2.avatarColor,
+        id: secondUser.id,
+        name: secondUser.name,
+        avatarColor: secondUser.avatarColor,
+        avatar: secondUser.avatar || null,
+        avatarUrl: secondUser.avatarUrl || null,
         topic: second.preference,
         online: true,
       },
@@ -233,9 +304,11 @@ function tryMatchUsers(io) {
     io.to(second.socketId).emit("match:found", {
       roomId,
       partner: {
-        id: user1.id,
-        name: user1.name,
-        avatarColor: user1.avatarColor,
+        id: firstUser.id,
+        name: firstUser.name,
+        avatarColor: firstUser.avatarColor,
+        avatar: firstUser.avatar || null,
+        avatarUrl: firstUser.avatarUrl || null,
         topic: first.preference,
         online: true,
       },
@@ -244,9 +317,11 @@ function tryMatchUsers(io) {
 }
 
 export function initSocket(io) {
+  runtimeState.io = io;
+
   // ==================== Socket Authentication ====================
 
-  io.use((socket, next) => {
+  io.use(async (socket, next) => {
     const token = socket.handshake.auth?.token;
 
     if (!token) {
@@ -255,7 +330,7 @@ export function initSocket(io) {
 
     try {
       const payload = verifyToken(token);
-      const user = db.users.find((u) => u.id === payload.sub);
+      const user = await User.findOne({ id: payload.sub }).lean();
 
       if (!user || user.status !== "active") {
         return next(new Error("Account unavailable"));
@@ -264,31 +339,19 @@ export function initSocket(io) {
       socket.userId = user.id;
       socket.userRole = user.role;
 
-      next();
+      return next();
     } catch {
-      try {
-        logActivity({
-          actorId: null,
-          actorName: "Unknown visitor",
-          actorEmail: null,
-          actorRole: "guest",
-          action: "SOCKET_AUTH_FAILED",
-          category: "security",
-          description:
-            "A Socket.IO connection was rejected due to an invalid token.",
-          metadata: {},
-          ipAddress: socket.handshake.address || null,
-          userAgent: socket.handshake.headers?.["user-agent"] || null,
-          status: "failed",
-        });
-      } catch (error) {
-        console.error(
-          "Socket authentication logging failed:",
-          error.message
-        );
-      }
+      await recordSocketActivity(socket, null, {
+        actorName: "Unknown visitor",
+        actorRole: "guest",
+        action: "SOCKET_AUTH_FAILED",
+        category: "security",
+        description:
+          "A Socket.IO connection was rejected due to an invalid token.",
+        status: "failed",
+      });
 
-      next(new Error("Invalid token"));
+      return next(new Error("Invalid token"));
     }
   });
 
@@ -297,9 +360,7 @@ export function initSocket(io) {
   io.on("connection", (socket) => {
     const userId = socket.userId;
 
-    // Cancel a pending offline event if the user reconnects.
     const pendingDisconnect = runtimeState.disconnectTimers.get(userId);
-
     if (pendingDisconnect) {
       clearTimeout(pendingDisconnect);
       runtimeState.disconnectTimers.delete(userId);
@@ -313,22 +374,17 @@ export function initSocket(io) {
 
     runtimeState.onlineUsers.get(userId).add(socket.id);
 
-    // Update the socket ID if the user was waiting in the queue.
     runtimeState.waitingQueue = runtimeState.waitingQueue.map((entry) =>
-      entry.userId === userId
-        ? { ...entry, socketId: socket.id }
-        : entry
+      entry.userId === userId ? { ...entry, socketId: socket.id } : entry
     );
 
-    // Record and broadcast only a genuinely new online session.
     if (isFirstConnection) {
-      recordSocketActivity(socket, userId, {
+      void recordSocketActivity(socket, userId, {
         action: "USER_ONLINE",
         category: "presence",
         description: "User came online.",
       });
 
-      // Notify connected clients that this user is online.
       io.emit("presence:changed", {
         userId,
         online: true,
@@ -341,46 +397,66 @@ export function initSocket(io) {
 
     // ==================== Random Chat Queue ====================
 
-    socket.on("queue:join", ({ preference = "Any" } = {}) => {
-      if (socket.userRole === "admin") {
+    socket.on("queue:join", async ({ preference = "Any" } = {}) => {
+      try {
+        const currentUser = await User.findOne({
+          id: userId,
+          status: "active",
+        }).lean();
+
+        if (!currentUser) {
+          socket.emit("chat:error", {
+            message: "Your account is no longer available.",
+          });
+          socket.disconnect(true);
+          return;
+        }
+
+        if (currentUser.role === "admin") {
+          socket.emit("chat:error", {
+            message: "Admin accounts cannot join user chat queues.",
+          });
+          return;
+        }
+
+        await leaveActiveRoom(io, userId, "partner_next", socket);
+
+        const alreadyWaiting = runtimeState.waitingQueue.some(
+          (entry) => entry.userId === userId
+        );
+
+        removeFromQueue(userId);
+
+        runtimeState.waitingQueue.push({
+          userId,
+          socketId: socket.id,
+          preference,
+          joinedAt: Date.now(),
+        });
+
+        if (!alreadyWaiting) {
+          await recordSocketActivity(socket, userId, {
+            action: "RANDOM_CHAT_QUEUE_JOINED",
+            category: "random_chat",
+            description: "User joined the Random Chat waiting queue.",
+            metadata: { preference },
+          });
+        }
+
+        socket.emit("queue:waiting", {
+          position: runtimeState.waitingQueue.length,
+        });
+
+        await tryMatchUsers(io);
+      } catch (err) {
+        console.error("queue:join error:", err.message);
         socket.emit("chat:error", {
-          message: "Admin accounts cannot join user chat queues.",
-        });
-        return;
-      }
-
-      leaveActiveRoom(io, userId, "partner_next", socket);
-
-      const alreadyWaiting = runtimeState.waitingQueue.some(
-        (entry) => entry.userId === userId
-      );
-
-      removeFromQueue(userId);
-
-      runtimeState.waitingQueue.push({
-        userId,
-        socketId: socket.id,
-        preference,
-        joinedAt: Date.now(),
-      });
-
-      if (!alreadyWaiting) {
-        recordSocketActivity(socket, userId, {
-          action: "RANDOM_CHAT_QUEUE_JOINED",
-          category: "random_chat",
-          description: "User joined the Random Chat waiting queue.",
-          metadata: { preference },
+          message: "Unable to join matching queue right now.",
         });
       }
-
-      socket.emit("queue:waiting", {
-        position: runtimeState.waitingQueue.length,
-      });
-
-      tryMatchUsers(io);
     });
 
-    socket.on("queue:leave", () => {
+    socket.on("queue:leave", async () => {
       const wasWaiting = runtimeState.waitingQueue.some(
         (entry) => entry.userId === userId
       );
@@ -388,7 +464,7 @@ export function initSocket(io) {
       removeFromQueue(userId);
 
       if (wasWaiting) {
-        recordSocketActivity(socket, userId, {
+        await recordSocketActivity(socket, userId, {
           action: "RANDOM_CHAT_QUEUE_LEFT",
           category: "random_chat",
           description: "User left the Random Chat waiting queue.",
@@ -400,150 +476,177 @@ export function initSocket(io) {
 
     // ==================== BlinkBot Chat ====================
 
-    socket.on("queue:bot", () => {
-      if (socket.userRole === "admin") {
-        socket.emit("chat:error", {
-          message: "Admin accounts cannot use the user chat room.",
+    socket.on("queue:bot", async () => {
+      try {
+        const currentUser = await User.findOne({
+          id: userId,
+          status: "active",
+        }).lean();
+
+        if (!currentUser) {
+          socket.disconnect(true);
+          return;
+        }
+
+        if (currentUser.role === "admin") {
+          socket.emit("chat:error", {
+            message: "Admin accounts cannot use the user chat room.",
+          });
+          return;
+        }
+
+        await leaveActiveRoom(io, userId, "partner_next", socket);
+        removeFromQueue(userId);
+
+        const roomId = `bot-${crypto.randomUUID().slice(0, 8)}`;
+
+        runtimeState.activeRooms.set(roomId, {
+          id: roomId,
+          users: [userId, "blinkbot"],
+          isBotRoom: true,
+          createdAt: new Date().toISOString(),
+          messages: [],
         });
-        return;
-      }
 
-      leaveActiveRoom(io, userId, "partner_next", socket);
-      removeFromQueue(userId);
+        runtimeState.userRoom.set(userId, roomId);
 
-      const roomId = `bot-${crypto.randomUUID().slice(0, 8)}`;
+        await recordSocketActivity(socket, userId, {
+          action: "BOT_CHAT_STARTED",
+          category: "random_chat",
+          description: "User started a BlinkBot practice session.",
+          metadata: {
+            roomId,
+            partner: "BlinkBot",
+          },
+        });
 
-      runtimeState.activeRooms.set(roomId, {
-        id: roomId,
-        users: [userId, "blinkbot"],
-        isBotRoom: true,
-        createdAt: new Date().toISOString(),
-        messages: [],
-      });
-
-      runtimeState.userRoom.set(userId, roomId);
-
-      recordSocketActivity(socket, userId, {
-        action: "BOT_CHAT_STARTED",
-        category: "random_chat",
-        description: "User started a BlinkBot practice session.",
-        metadata: {
+        socket.emit("match:found", {
           roomId,
-          partner: "BlinkBot",
-        },
-      });
-
-      socket.emit("match:found", {
-        roomId,
-        partner: {
-          id: "blinkbot",
-          name: "BlinkBot (Solo Demo)",
-          avatarColor: "#0d9488",
-          topic: "Demo Practice",
-          online: true,
-          isBot: true,
-        },
-      });
+          partner: {
+            id: "blinkbot",
+            name: "BlinkBot (Solo Demo)",
+            avatarColor: "#0d9488",
+            topic: "Demo Practice",
+            online: true,
+            isBot: true,
+          },
+        });
+      } catch (err) {
+        console.error("queue:bot error:", err.message);
+        socket.emit("chat:error", {
+          message: "Unable to start practice chat right now.",
+        });
+      }
     });
 
     // ==================== Chat Messages ====================
 
-    socket.on("chat:message", ({ roomId, text } = {}) => {
-      const cleanText = String(text || "").trim().slice(0, 1000);
+    socket.on("chat:message", async ({ roomId, text } = {}) => {
+      try {
+        const currentUser = await User.findOne({
+          id: userId,
+          status: "active",
+        }).lean();
 
-      if (!cleanText) return;
-
-      const activeRoomId = runtimeState.userRoom.get(userId);
-
-      if (!activeRoomId || activeRoomId !== roomId) {
-        socket.emit("chat:error", {
-          message: "This chat session is no longer active.",
-        });
-        return;
-      }
-
-      if (!checkRateLimit(userId)) {
-        recordSocketActivity(socket, userId, {
-          action: "CHAT_MESSAGE_RATE_LIMITED",
-          category: "security",
-          description:
-            "A chat message was rejected because the user exceeded the message rate limit.",
-          status: "blocked",
-        });
-
-        socket.emit("chat:error", {
-          message:
-            "You are sending messages too quickly. Please wait a moment.",
-        });
-
-        return;
-      }
-
-      const room = runtimeState.activeRooms.get(roomId);
-
-      if (!room) return;
-
-      const msg = {
-        id: crypto.randomUUID(),
-        roomId,
-        senderId: userId,
-        text: cleanText,
-        timestamp: new Date().toISOString(),
-      };
-
-      room.messages.push(msg);
-
-      // Record the event only. Never record message text.
-      recordSocketActivity(socket, userId, {
-        action: "CHAT_MESSAGE_SENT",
-        category: "messaging",
-        description: "User sent a Random Chat message.",
-        metadata: {
-          roomId,
-          isBotRoom: Boolean(room.isBotRoom),
-        },
-      });
-
-      for (const participantId of room.users) {
-        if (participantId === "blinkbot") continue;
-
-        const sockets = runtimeState.onlineUsers.get(participantId);
-
-        if (sockets) {
-          for (const sid of sockets) {
-            io.to(sid).emit("chat:message", msg);
-          }
+        if (!currentUser) {
+          socket.emit("account:deleted", {
+            message: "Your account is no longer available.",
+          });
+          socket.disconnect(true);
+          return;
         }
-      }
 
-      // BlinkBot response
-      if (room.isBotRoom) {
-        socket.emit("chat:typing", {
-          roomId,
-          isTyping: true,
-        });
+        const cleanText = String(text || "").trim().slice(0, 1000);
+        if (!cleanText) return;
 
-        setTimeout(() => {
-          if (!runtimeState.activeRooms.has(roomId)) return;
+        const activeRoomId = runtimeState.userRoom.get(userId);
+        if (!activeRoomId || activeRoomId !== roomId) {
+          socket.emit("chat:error", {
+            message: "This chat session is no longer active.",
+          });
+          return;
+        }
 
-          socket.emit("chat:typing", {
-            roomId,
-            isTyping: false,
+        if (!(await checkRateLimit(userId))) {
+          await recordSocketActivity(socket, userId, {
+            action: "CHAT_MESSAGE_RATE_LIMITED",
+            category: "security",
+            description:
+              "A chat message was rejected because the user exceeded the message rate limit.",
+            status: "blocked",
           });
 
-          const reply = {
-            id: crypto.randomUUID(),
-            roomId,
-            senderId: "blinkbot",
-            text: BOT_REPLIES[
-              Math.floor(Math.random() * BOT_REPLIES.length)
-            ],
-            timestamp: new Date().toISOString(),
-          };
+          socket.emit("chat:error", {
+            message:
+              "You are sending messages too quickly. Please wait a moment.",
+          });
+          return;
+        }
 
-          room.messages.push(reply);
-          socket.emit("chat:message", reply);
-        }, 850);
+        const room = runtimeState.activeRooms.get(roomId);
+        if (!room) return;
+
+        const msg = {
+          id: crypto.randomUUID(),
+          roomId,
+          senderId: userId,
+          text: cleanText,
+          timestamp: new Date().toISOString(),
+        };
+
+        room.messages.push(msg);
+
+        await recordSocketActivity(socket, userId, {
+          action: "CHAT_MESSAGE_SENT",
+          category: "messaging",
+          description: "User sent a Random Chat message.",
+          metadata: {
+            roomId,
+            isBotRoom: Boolean(room.isBotRoom),
+          },
+        });
+
+        for (const participantId of room.users) {
+          if (participantId === "blinkbot") continue;
+
+          const sockets = runtimeState.onlineUsers.get(participantId);
+          if (sockets) {
+            for (const sid of sockets) {
+              io.to(sid).emit("chat:message", msg);
+            }
+          }
+        }
+
+        if (room.isBotRoom) {
+          socket.emit("chat:typing", {
+            roomId,
+            isTyping: true,
+          });
+
+          setTimeout(() => {
+            if (!runtimeState.activeRooms.has(roomId)) return;
+
+            socket.emit("chat:typing", {
+              roomId,
+              isTyping: false,
+            });
+
+            const reply = {
+              id: crypto.randomUUID(),
+              roomId,
+              senderId: "blinkbot",
+              text: BOT_REPLIES[
+                Math.floor(Math.random() * BOT_REPLIES.length)
+              ],
+              timestamp: new Date().toISOString(),
+            };
+
+            room.messages.push(reply);
+            socket.emit("chat:message", reply);
+          }, 850);
+        }
+      } catch (err) {
+        console.error("chat:message error:", err.message);
       }
     });
 
@@ -551,19 +654,15 @@ export function initSocket(io) {
 
     socket.on("chat:typing", ({ roomId, isTyping } = {}) => {
       const activeRoomId = runtimeState.userRoom.get(userId);
-
       if (!activeRoomId || activeRoomId !== roomId) return;
 
       const room = runtimeState.activeRooms.get(roomId);
-
       if (!room) return;
 
       const partnerId = room.users.find((id) => id !== userId);
-
       if (!partnerId || partnerId === "blinkbot") return;
 
       const partnerSockets = runtimeState.onlineUsers.get(partnerId);
-
       if (partnerSockets) {
         for (const sid of partnerSockets) {
           io.to(sid).emit("chat:typing", {
@@ -576,9 +675,8 @@ export function initSocket(io) {
 
     // ==================== End Chat ====================
 
-    socket.on("chat:end", () => {
-      leaveActiveRoom(io, userId, "ended_by_partner", socket);
-
+    socket.on("chat:end", async () => {
+      await leaveActiveRoom(io, userId, "ended_by_partner", socket);
       socket.emit("chat:ended", {
         reason: "ended_by_you",
       });
@@ -586,36 +684,50 @@ export function initSocket(io) {
 
     // ==================== Next Chat ====================
 
-    socket.on("chat:next", ({ preference = "Any" } = {}) => {
-      leaveActiveRoom(io, userId, "partner_next", socket);
+    socket.on("chat:next", async ({ preference = "Any" } = {}) => {
+      try {
+        const currentUser = await User.findOne({
+          id: userId,
+          status: "active",
+        }).lean();
 
-      const alreadyWaiting = runtimeState.waitingQueue.some(
-        (entry) => entry.userId === userId
-      );
+        if (!currentUser) {
+          socket.disconnect(true);
+          return;
+        }
 
-      removeFromQueue(userId);
+        await leaveActiveRoom(io, userId, "partner_next", socket);
 
-      runtimeState.waitingQueue.push({
-        userId,
-        socketId: socket.id,
-        preference,
-        joinedAt: Date.now(),
-      });
+        const alreadyWaiting = runtimeState.waitingQueue.some(
+          (entry) => entry.userId === userId
+        );
 
-      if (!alreadyWaiting) {
-        recordSocketActivity(socket, userId, {
-          action: "RANDOM_CHAT_NEXT",
-          category: "random_chat",
-          description: "User requested another Random Chat partner.",
-          metadata: { preference },
+        removeFromQueue(userId);
+
+        runtimeState.waitingQueue.push({
+          userId,
+          socketId: socket.id,
+          preference,
+          joinedAt: Date.now(),
         });
+
+        if (!alreadyWaiting) {
+          await recordSocketActivity(socket, userId, {
+            action: "RANDOM_CHAT_NEXT",
+            category: "random_chat",
+            description: "User requested another Random Chat partner.",
+            metadata: { preference },
+          });
+        }
+
+        socket.emit("queue:waiting", {
+          position: runtimeState.waitingQueue.length,
+        });
+
+        await tryMatchUsers(io);
+      } catch (err) {
+        console.error("chat:next error:", err.message);
       }
-
-      socket.emit("queue:waiting", {
-        position: runtimeState.waitingQueue.length,
-      });
-
-      tryMatchUsers(io);
     });
 
     // ==================== Disconnect ====================
@@ -626,10 +738,8 @@ export function initSocket(io) {
       if (set) {
         set.delete(socket.id);
 
-        // Wait until the final socket disconnects.
         if (set.size === 0) {
           const disconnectTimer = setTimeout(() => {
-            // Ignore an old timer if it was replaced or cancelled.
             if (
               runtimeState.disconnectTimers.get(userId) !== disconnectTimer
             ) {
@@ -639,13 +749,10 @@ export function initSocket(io) {
             runtimeState.disconnectTimers.delete(userId);
 
             const currentSockets = runtimeState.onlineUsers.get(userId);
-
-            // The user reconnected during the grace period.
             if (currentSockets && currentSockets.size > 0) {
               return;
             }
 
-            // The user is genuinely offline.
             runtimeState.onlineUsers.delete(userId);
 
             io.emit("presence:changed", {
@@ -653,7 +760,7 @@ export function initSocket(io) {
               online: false,
             });
 
-            recordSocketActivity(socket, userId, {
+            void recordSocketActivity(socket, userId, {
               action: "USER_OFFLINE",
               category: "presence",
               description: "User went offline.",
@@ -661,7 +768,7 @@ export function initSocket(io) {
 
             removeFromQueue(userId);
 
-            leaveActiveRoom(
+            void leaveActiveRoom(
               io,
               userId,
               "partner_disconnected",

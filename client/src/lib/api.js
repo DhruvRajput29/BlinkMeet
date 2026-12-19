@@ -28,7 +28,11 @@ export async function apiRequest(path, options = {}) {
     delete headers["content-type"];
   }
 
-  if (token) {
+  // Do not attach an existing BlinkMeet session token
+  // to the Google authentication endpoint.
+  const isGoogleLogin = path === "/auth/google";
+
+  if (token && !isGoogleLogin) {
     headers.Authorization = `Bearer ${token}`;
   }
 
@@ -40,7 +44,14 @@ export async function apiRequest(path, options = {}) {
   const data = await res.json().catch(() => ({}));
 
   if (!res.ok) {
-    throw new Error(data.error || "Something went wrong.");
+    const error = new Error(
+      data.error || `Request failed with status ${res.status}.`
+    );
+
+    error.status = res.status;
+    error.data = data;
+
+    throw error;
   }
 
   return data;

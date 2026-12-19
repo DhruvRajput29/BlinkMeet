@@ -1,6 +1,36 @@
 import React from "react";
 import { MapPin } from "lucide-react";
 
+import avatar1 from "../../assets/avtar/avatar1.png";
+import avatar2 from "../../assets/avtar/avatar2.png";
+import avatar3 from "../../assets/avtar/avatar3.png";
+import avatar4 from "../../assets/avtar/avatar4.png";
+import avatar5 from "../../assets/avtar/avatar5.png";
+import avatar6 from "../../assets/avtar/avatar6.png";
+import avatar7 from "../../assets/avtar/avatar7.png";
+import avatar8 from "../../assets/avtar/avatar8.png";
+import avatar9 from "../../assets/avtar/avatar9.png";
+import avatar10 from "../../assets/avtar/avatar10.png";
+import avatar11 from "../../assets/avtar/avatar11.png";
+import avatar12 from "../../assets/avtar/avatar12.png";
+import avatar13 from "../../assets/avtar/avatar13.png";
+
+const AVATARS = {
+  "avatar1.png": avatar1,
+  "avatar2.png": avatar2,
+  "avatar3.png": avatar3,
+  "avatar4.png": avatar4,
+  "avatar5.png": avatar5,
+  "avatar6.png": avatar6,
+  "avatar7.png": avatar7,
+  "avatar8.png": avatar8,
+  "avatar9.png": avatar9,
+  "avatar10.png": avatar10,
+  "avatar11.png": avatar11,
+  "avatar12.png": avatar12,
+  "avatar13.png": avatar13,
+};
+
 export function UserProfileCard({
   person,
   subtitle,
@@ -10,6 +40,8 @@ export function UserProfileCard({
 }) {
   if (!person) return null;
   const location = [person.city, person.country].filter(Boolean).join(", ");
+  const imageSrc =
+    person.avatarUrl || (person.avatar ? AVATARS[person.avatar] : null);
 
   return (
     <div
@@ -17,12 +49,20 @@ export function UserProfileCard({
     >
       <div className="flex items-start gap-3">
         <div className="relative shrink-0">
-          <div
-            className="flex h-11 w-11 items-center justify-center rounded-full text-sm font-bold text-white shadow-sm"
-            style={{ backgroundColor: person.avatarColor || "#53429b" }}
-          >
-            {person.name?.[0]?.toUpperCase() || "U"}
-          </div>
+          {imageSrc ? (
+            <img
+              src={imageSrc}
+              alt={person.name || "Member"}
+              className="h-11 w-11 rounded-full border border-slate-700 object-cover shadow-sm"
+            />
+          ) : (
+            <div
+              className="flex h-11 w-11 items-center justify-center rounded-full text-sm font-bold text-white shadow-sm"
+              style={{ backgroundColor: person.avatarColor || "#53429b" }}
+            >
+              {person.name?.[0]?.toUpperCase() || "U"}
+            </div>
+          )}
           {person.online && (
             <span
               className="absolute -bottom-0.5 -right-0.5 h-3 w-3 rounded-full border-2 border-slate-900 bg-emerald-400"

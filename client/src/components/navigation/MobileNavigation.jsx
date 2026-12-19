@@ -11,9 +11,11 @@ import {
   Globe,
   Hash,
   Users,
+  UserCheck,
   ShieldCheck,
   Mail,
   Info,
+  Home,
 } from "lucide-react";
 import { canAccessPage } from "../../config/navigation";
 
@@ -63,6 +65,16 @@ export function MobileNavigation({
           <NavLink to="/members" onClick={onClose} className={linkClass}>
             <Users className="h-4 w-4 shrink-0" />
             Members
+          </NavLink>
+
+          <NavLink to="/friends" onClick={onClose} className={linkClass}>
+            <UserCheck className="h-4 w-4 shrink-0" />
+            Friends
+          </NavLink>
+
+          <NavLink to="/home" onClick={onClose} className={linkClass}>
+            <Home className="h-4 w-4 shrink-0" />
+            Home
           </NavLink>
 
           <NavLink to="/messages" onClick={onClose} className={linkClass}>

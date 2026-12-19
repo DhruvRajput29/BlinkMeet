@@ -8,6 +8,8 @@ import {
   Upload,
   ImagePlus,
   X,
+  Copy,
+  UserRound,
 } from "lucide-react";
 
 import { useAuth } from "../context/AuthContext";
@@ -67,9 +69,43 @@ export function ProfilePage() {
     user?.avatarUrl || null
   );
 
+  const [friendCode, setFriendCode] = useState(
+    user?.friendCode || ""
+  );
+  const [copied, setCopied] = useState(false);
+
   const [status, setStatus] = useState("");
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
+
+  // Load Friend ID if it is not already available in AuthContext.
+  useEffect(() => {
+    setFriendCode(user?.friendCode || "");
+
+    if (user?.friendCode) return;
+
+    let cancelled = false;
+
+    const fetchFriendCode = async () => {
+      try {
+        const data = await apiRequest("/friends/my-code");
+
+        if (!cancelled) {
+          setFriendCode(data.friendCode || "");
+        }
+      } catch (err) {
+        if (!cancelled) {
+          console.error("Unable to load Friend ID:", err);
+        }
+      }
+    };
+
+    fetchFriendCode();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [user?.friendCode]);
 
   // Clean up temporary preview URLs.
   useEffect(() => {
@@ -89,6 +125,17 @@ export function ProfilePage() {
 
   const currentProfileImage =
     imagePreview || selectedAvatar;
+
+  const handleCopyFriendCode = async () => {
+    if (!friendCode) return;
+
+    try {
+      await navigator.clipboard.writeText(friendCode);
+      setCopied(true);
+    } catch (err) {
+      setError("Unable to copy Friend ID. Please copy it manually.");
+    }
+  };
 
   const handleImageChange = (e) => {
     const file = e.target.files?.[0];
@@ -190,7 +237,6 @@ export function ProfilePage() {
     <UserLayout
       title="Profile Management"
       subtitle="Customize how you appear in Random Chat and set your matching preference."
-      maxWidth="max-w-4xl"
     >
       <div className="rounded-2xl border border-slate-800 bg-slate-900 p-6 shadow-sm sm:p-8">
 
@@ -231,6 +277,55 @@ export function ProfilePage() {
               </p>
             )}
           </div>
+        </div>
+
+        {/* FRIEND ID */}
+        <div className="mb-6 rounded-2xl border border-violet-500/30 bg-gradient-to-br from-violet-500/10 to-indigo-500/10 p-5">
+          <div className="mb-3 flex items-center gap-2">
+            <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-violet-500/15 text-violet-300">
+              <UserRound className="h-5 w-5" />
+            </div>
+
+            <div>
+              <h3 className="text-sm font-bold text-white">
+                Your BlinkMeet Friend ID
+              </h3>
+              <p className="text-xs text-slate-400">
+                Your unique identity on BlinkMeet
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-700 bg-slate-950 p-3">
+            <span className="font-mono text-xl font-bold tracking-wider text-violet-300">
+              {friendCode || "Loading..."}
+            </span>
+
+            <button
+              type="button"
+              onClick={handleCopyFriendCode}
+              disabled={!friendCode}
+              className="inline-flex items-center gap-2 rounded-lg bg-violet-600 px-4 py-2 text-xs font-semibold text-white transition hover:bg-violet-500 disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              {copied ? (
+                <>
+                  <Check className="h-4 w-4" />
+                  Copied
+                </>
+              ) : (
+                <>
+                  <Copy className="h-4 w-4" />
+                  Copy ID
+                </>
+              )}
+            </button>
+          </div>
+
+          <p className="mt-3 text-xs leading-relaxed text-slate-400">
+            Share your Friend ID with other people so they can
+            find your profile and send you a friend request.
+            Your Friend ID cannot be changed.
+          </p>
         </div>
 
         <StatusBanner

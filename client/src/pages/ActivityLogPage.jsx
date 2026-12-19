@@ -77,6 +77,7 @@ const getStatusStyle = (status) => {
     case "error":
       return "bg-red-500/10 text-red-400 border-red-500/20";
     case "warning":
+    case "blocked":
       return "bg-amber-500/10 text-amber-400 border-amber-500/20";
     default:
       return "bg-slate-500/10 text-slate-400 border-slate-500/20";
@@ -319,6 +320,7 @@ export default function ActivityLogPage() {
               <option value="account">Account</option>
               <option value="profile">Profile</option>
               <option value="messages">Direct Messages</option>
+              <option value="friends">Friends</option>
               <option value="notifications">Notifications</option>
               <option value="random_chat">Random Chat</option>
               <option value="safety">Safety</option>
@@ -337,6 +339,7 @@ export default function ActivityLogPage() {
               <option value="all">All statuses</option>
               <option value="success">Success</option>
               <option value="failed">Failed</option>
+              <option value="blocked">Blocked</option>
               <option value="warning">Warning</option>
             </FilterSelect>
 

@@ -18,6 +18,7 @@ export function AuthLayout({
   activeTab,
   onTabChange,
   onGoogleClick,
+  googleLoading = false,
   children,
 }) {
   return (
@@ -31,16 +32,7 @@ export function AuthLayout({
 
         {/* Left section */}
         <section className="flex flex-col items-center text-center lg:items-start lg:text-left">
-          <Link
-            to="/"
-            className="mb-7 inline-flex items-center gap-2 text-xl font-extrabold text-white"
-          >
-            <span className="flex h-9 w-9 items-center justify-center rounded-xl bg-violet-600">
-              <MessageSquare size={19} />
-            </span>
-            Blink<span className="text-violet-300">Meet</span>
-          </Link>
-
+          
           <h1 className="text-3xl font-extrabold tracking-tight text-white sm:text-4xl md:text-5xl">
             Free Online Chat
           </h1>
@@ -52,7 +44,8 @@ export function AuthLayout({
           <button
             type="button"
             onClick={onGoogleClick}
-            className="mt-6 inline-flex items-center gap-3 rounded-lg bg-white px-5 py-3 text-sm font-semibold text-slate-800 shadow-lg transition hover:bg-slate-100"
+            disabled={googleLoading}
+            className="mt-6 inline-flex cursor-pointer items-center gap-3 rounded-lg bg-white px-5 py-3 text-sm font-semibold text-slate-800 shadow-lg transition hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-70"
           >
             <svg viewBox="0 0 48 48" className="h-5 w-5">
               <path fill="#EA4335" d="M24 9.5c3.54 0 6.71 1.22 9.21 3.6l6.85-6.85C35.9 2.38 30.47 0 24 0 14.62 0 6.51 5.38 2.56 13.22l7.98 6.19C12.43 13.72 17.74 9.5 24 9.5Z" />
@@ -60,7 +53,7 @@ export function AuthLayout({
               <path fill="#FBBC05" d="M10.54 28.59A14.4 14.4 0 0 1 9.75 24c0-1.59.27-3.13.75-4.59l-7.98-6.19A23.9 23.9 0 0 0 0 24c0 3.89.93 7.57 2.56 10.78l7.98-6.19Z" />
               <path fill="#34A853" d="M24 48c6.47 0 11.9-2.13 15.86-5.81l-7.3-5.66c-2.03 1.36-4.63 2.17-8.56 2.17-6.26 0-11.57-4.22-13.46-9.91l-7.98 6.19C6.51 42.62 14.62 48 24 48Z" />
             </svg>
-            Continue with Google
+            {googleLoading ? "Connecting with Google..." : "Continue with Google"}
           </button>
 
           <div className="mt-10 hidden max-w-xl flex-wrap gap-3 lg:flex">

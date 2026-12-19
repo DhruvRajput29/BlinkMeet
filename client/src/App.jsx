@@ -14,9 +14,10 @@ import { ProtectedRoute } from "./components/ProtectedRoute";
 
 // Background images
 import browsePageBg from "./assets/browse_page_bg.jpg";
-import chatRoomBg from "./assets/chat_room_bg.jpg";
+import chatRoomBg from "./assets/chat_room_bg.png";
 import memberBg from "./assets/members_bg.jpg";
 import overviewBg from "./assets/overview_bg.jpg";
+import friendBg from "./assets/friend_bg.png";
 
 import { HomePage } from "./pages/HomePage";
 import { AboutPage } from "./pages/AboutPage";
@@ -35,8 +36,10 @@ import { RandomChatPage } from "./pages/RandomChatPage";
 import { AdminDashboardPage } from "./pages/AdminDashboardPage";
 import { ProfileViewsPage } from "./pages/ProfileViewsPage";
 import { MessagesPage } from "./pages/MessagesPage";
+
 import ActivityLogPage from "./pages/ActivityLogPage";
 import NotFoundPage from "./pages/NotFoundPage";
+import FriendsPage from "./pages/FriendsPage";
 
 // Redirect authenticated users away from auth pages
 function AuthRedirect({ children }) {
@@ -94,6 +97,7 @@ function AppLayout() {
 
   const backgroundImages = {
     "/talk-to-strangers": browsePageBg,
+    "/home": browsePageBg,
     "/members": memberBg,
     "/chat-rooms": chatRoomBg,
     "/dashboard": overviewBg,
@@ -101,6 +105,7 @@ function AppLayout() {
     "/profile-views": overviewBg,
     "/profile": overviewBg,
     "/settings": overviewBg,
+    "/friends": friendBg
   };
 
   const backgroundImage = backgroundImages[location.pathname];
@@ -110,10 +115,12 @@ function AppLayout() {
       <Routes>
         {/* DEFAULT ROUTE */}
         <Route path="/" element={<HomeRedirect />} />
+        <Route path="/home" element={<HomePage />} />
 
         {/* PUBLIC INFORMATION PAGES */}
         <Route path="/about" element={<AboutPage />} />
         <Route path="/contact" element={<ContactPage />} />
+        <Route path="/safety" element={<SafetyPage />} />
 
         <Route
           path="/privacy-policy"
@@ -138,6 +145,15 @@ function AppLayout() {
         {/* AUTH ROUTES */}
         <Route
           path="/login"
+          element={
+            <AuthRedirect>
+              <LoginPage />
+            </AuthRedirect>
+          }
+        />
+
+        <Route
+          path="/register"
           element={
             <AuthRedirect>
               <LoginPage />
@@ -192,6 +208,25 @@ function AppLayout() {
           element={
             <ProtectedRoute userOnly>
               <MembersPage />
+            </ProtectedRoute>
+          }
+        />
+
+        {/* FRIEND ROUTES */}
+        <Route
+          path="/friends"
+          element={
+            <ProtectedRoute userOnly>
+              <FriendsPage />
+            </ProtectedRoute>
+          }
+        />
+
+        <Route
+          path="/friend-requests"
+          element={
+            <ProtectedRoute userOnly>
+              <FriendsPage />
             </ProtectedRoute>
           }
         />
