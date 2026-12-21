@@ -1,3 +1,5 @@
+# Firebase Admin SDK credentials
+server/*firebase-adminsdk*.json
 
 # Dependencies
 node_modules/
