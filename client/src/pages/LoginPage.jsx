@@ -454,7 +454,7 @@ export function LoginPage() {
                 <button
                   type="submit"
                   disabled={loading}
-                  className="flex w-full cursor-pointer items-center justify-center gap-2 rounded-lg bg-gradient-to-r from-blue-500 to-pink-500 py-2.5 text-xs font-bold text-white transition hover:brightness-110 disabled:opacity-60"
+                  className="flex w-full cursor-pointer items-center justify-center gap-2 rounded-lg bg-linear-to-r from-blue-500 to-pink-500 py-2.5 text-xs font-bold text-white transition hover:brightness-110 disabled:opacity-60"
                 >
                   {loading ? "Sending code..." : "Send Verification Code"}
                   {!loading && <ArrowRight size={14} />}
@@ -494,7 +494,7 @@ export function LoginPage() {
                 <button
                   type="submit"
                   disabled={loading || verificationCode.length !== 6}
-                  className="flex w-full cursor-pointer items-center justify-center gap-2 rounded-lg bg-gradient-to-r from-blue-500 to-pink-500 py-2.5 text-xs font-bold text-white transition hover:brightness-110 disabled:opacity-60"
+                  className="flex w-full cursor-pointer items-center justify-center gap-2 rounded-lg bg-linear-to-r from-blue-500 to-pink-500 py-2.5 text-xs font-bold text-white transition hover:brightness-110 disabled:opacity-60"
                 >
                   {loading
                     ? "Verifying..."
@@ -610,7 +610,7 @@ export function LoginPage() {
               <button
                 type="submit"
                 disabled={loading}
-                className="flex w-full cursor-pointer items-center justify-center gap-2 rounded-lg bg-gradient-to-r from-blue-500 to-pink-500 py-2.5 text-xs font-bold text-white transition hover:brightness-110 disabled:opacity-60"
+                className="flex w-full cursor-pointer items-center justify-center gap-2 rounded-lg bg-linear-to-r from-blue-500 to-pink-500 py-2.5 text-xs font-bold text-white transition hover:brightness-110 disabled:opacity-60"
               >
                 {loading ? "Signing in..." : "Login"}
                 {!loading && <LogIn size={14} />}
