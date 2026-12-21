@@ -60,17 +60,28 @@ export function AuthProvider({ children }) {
       return;
     }
 
-    try {
-      const data = await apiRequest("/auth/me");
-      setUser(data.user);
-      connectSocket(token);
-    } catch {
-      setToken(null);
-      setUser(null);
-      disconnectSocket();
-    } finally {
-      setLoading(false);
+    // Try a few times, for example while the server is restarting.
+    for (let attempt = 1; attempt <= 5; attempt += 1) {
+      try {
+        const data = await apiRequest("/auth/me");
+        setUser(data.user);
+        connectSocket(token);
+        break;
+      } catch (error) {
+        // Log out only if the server says this session is not valid.
+        if (error.status === 401 || error.status === 403) {
+          setToken(null);
+          setUser(null);
+          disconnectSocket();
+          break;
+        }
+        // Server or network problem: keep the token and try again.
+        if (attempt < 5) {
+          await new Promise((resolve) => setTimeout(resolve, 1500));
+        }
+      }
     }
+    setLoading(false);
   }, [connectSocket, disconnectSocket]);
 
   useEffect(() => {
