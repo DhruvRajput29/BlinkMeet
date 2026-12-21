@@ -1,4 +1,3 @@
-
 import mongoose from "mongoose";
 
 const userSchema = new mongoose.Schema(
@@ -40,14 +39,21 @@ const userSchema = new mongoose.Schema(
       select: false,
     },
 
+    // Firebase Authentication UID for email/password accounts
+    firebaseUid: {
+      type: String,
+      default: undefined,
+      select: false,
+    },
+
     // Authentication provider
     authProvider: {
       type: String,
-      enum: ["local", "google"],
+      enum: ["local", "firebase", "google"],
       default: "local",
     },
 
-    // Optional because Google users may not have a password
+    // Optional for Firebase and Google users
     passwordHash: {
       type: String,
       default: null,
@@ -143,13 +149,23 @@ const userSchema = new mongoose.Schema(
   }
 );
 
-// Unique Google ID only when one exists.
+// Unique provider IDs only when present.
 userSchema.index(
   { googleId: 1 },
   {
     unique: true,
     partialFilterExpression: {
       googleId: { $type: "string" },
+    },
+  }
+);
+
+userSchema.index(
+  { firebaseUid: 1 },
+  {
+    unique: true,
+    partialFilterExpression: {
+      firebaseUid: { $type: "string" },
     },
   }
 );

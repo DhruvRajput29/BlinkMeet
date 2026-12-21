@@ -4,6 +4,7 @@ import crypto from "node:crypto";
 
 import User from "./models/User.js";
 import Activity from "./models/Activity.js";
+import { inMaintenance } from "./utils/safety.js";
 
 const JWT_SECRET =
   process.env.JWT_SECRET || "blinkmeet-dev-secret-change-in-prod";
@@ -161,6 +162,18 @@ export async function requireAuth(req, res, next) {
 
     // Use the database role, not the role stored in the JWT.
     req.user = user;
+
+    // Maintenance mode: users can still view pages, but cannot make changes.
+    if (
+      user.role !== "admin" &&
+      req.method !== "GET" &&
+      req.path !== "/auth/logout" &&
+      (await inMaintenance())
+    ) {
+      return res.status(503).json({
+        error: "BlinkMeet is under maintenance. Please try again later.",
+      });
+    }
 
     return next();
   } catch (error) {

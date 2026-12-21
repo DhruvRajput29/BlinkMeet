@@ -7,7 +7,9 @@ import React, {
   useState,
 } from "react";
 import { io } from "socket.io-client";
+
 import { apiRequest, getToken, setToken } from "../lib/api";
+import { auth, signOut } from "../config/firebase";
 
 const AuthContext = createContext(null);
 
@@ -79,12 +81,12 @@ export function AuthProvider({ children }) {
     };
   }, [refreshUser, disconnectSocket]);
 
-  const applyAuthSession = (data) => {
+  const applyAuthSession = (data, remember = true) => {
     if (!data?.token || !data?.user) {
       throw new Error("Invalid authentication response from server.");
     }
 
-    setToken(data.token);
+    setToken(data.token, remember);
     setUser(data.user);
 
     disconnectSocket();
@@ -93,16 +95,23 @@ export function AuthProvider({ children }) {
     return data.user;
   };
 
-  const login = async (email, password, adminOnly = false) => {
+  // Email/password login and admin login.
+  const login = async (email, password, remember = true, adminOnly = false) => {
+    const cleanEmail = String(email || "").trim().toLowerCase();
+
     const data = await apiRequest("/auth/login", {
       method: "POST",
-      body: JSON.stringify({ email, password, adminOnly }),
+      body: JSON.stringify({
+        email: cleanEmail,
+        password,
+        adminOnly,
+      }),
     });
 
-    return applyAuthSession(data);
+    return applyAuthSession(data, remember);
   };
 
-  // Firebase Google ID token -> BlinkMeet backend -> MongoDB -> BlinkMeet JWT
+  // Google authentication remains unchanged.
   const loginWithGoogle = async (credential) => {
     if (!credential || typeof credential !== "string") {
       throw new Error("Firebase authentication token is missing.");
@@ -126,6 +135,7 @@ export function AuthProvider({ children }) {
     }
   };
 
+  // Send a 6-digit OTP to the user's email.
   const sendSignupCode = async (
     name,
     email,
@@ -133,18 +143,27 @@ export function AuthProvider({ children }) {
     country,
     city
   ) => {
-    return apiRequest("/auth/register/send-code", {
+    const cleanEmail = String(email || "").trim().toLowerCase();
+
+    if (!cleanEmail) {
+      throw new Error("Please enter a valid email address.");
+    }
+
+    const data = await apiRequest("/auth/register/send-code", {
       method: "POST",
       body: JSON.stringify({
         name,
-        email,
+        email: cleanEmail,
         password,
         country,
         city,
       }),
     });
+
+    return data;
   };
 
+  // Verify the 6-digit OTP and create the BlinkMeet account.
   const register = async (
     name,
     email,
@@ -153,25 +172,40 @@ export function AuthProvider({ children }) {
     city,
     verificationCode
   ) => {
+    const cleanEmail = String(email || "").trim().toLowerCase();
+    const cleanCode = String(verificationCode || "").trim();
+
+    if (!/^\d{6}$/.test(cleanCode)) {
+      throw new Error("Please enter the valid 6-digit verification code.");
+    }
+
     const data = await apiRequest("/auth/register", {
       method: "POST",
       body: JSON.stringify({
         name,
-        email,
+        email: cleanEmail,
         password,
         country,
         city,
-        verificationCode,
+        verificationCode: cleanCode,
       }),
     });
 
     return applyAuthSession(data);
   };
 
-  const logout = () => {
+  const logout = async () => {
+    // Record the logout while the token is still available.
+    apiRequest("/auth/logout", { method: "POST" }).catch(() => {});
     setToken(null);
     setUser(null);
     disconnectSocket();
+
+    try {
+      await signOut(auth);
+    } catch (error) {
+      console.error("Firebase logout failed:", error);
+    }
   };
 
   return (

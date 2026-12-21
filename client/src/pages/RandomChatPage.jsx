@@ -42,7 +42,9 @@ export function RandomChatPage() {
   }, [topicParam]);
 
   useEffect(() => {
-    messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
+    // Scroll only the message box, not the whole page.
+    const box = messagesEndRef.current?.closest(".overflow-y-auto");
+    box?.scrollTo({ top: box.scrollHeight, behavior: "smooth" });
   }, [messages, notices, partnerTyping]);
 
   useEffect(() => {

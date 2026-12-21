@@ -8,7 +8,7 @@ import { ChatLayout } from "../components/chat/ChatLayout";
 import { ChatComposer } from "../components/chat/ChatControls";
 
 export function MessagesPage() {
-  const { user } = useAuth();
+  const { user, socket } = useAuth();
   const [searchParams] = useSearchParams();
   const initialPeerId = searchParams.get("user");
 
@@ -47,8 +47,23 @@ export function MessagesPage() {
       .catch(() => {});
   }, [selectedPeerId]);
 
+  // Show new messages without reloading the page.
   useEffect(() => {
-    bottomRef.current?.scrollIntoView({ behavior: "smooth" });
+    if (!socket) return;
+    const onNewMessage = async ({ senderId }) => {
+      if (senderId === selectedPeerId) {
+        await apiRequest(`/messages/read/${senderId}`, { method: "PATCH" }).catch(() => {});
+      }
+      loadMessages();
+    };
+    socket.on("dm:new", onNewMessage);
+    return () => socket.off("dm:new", onNewMessage);
+  }, [socket, selectedPeerId, loadMessages]);
+
+  useEffect(() => {
+    // Scroll only the message box, not the whole page.
+    const box = bottomRef.current?.closest(".overflow-y-auto");
+    box?.scrollTo({ top: box.scrollHeight, behavior: "smooth" });
   }, [messages, selectedPeerId]);
 
   const selectedPeer = peers.find((p) => p.id === selectedPeerId);

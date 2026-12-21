@@ -111,7 +111,7 @@ export function LoginPage() {
     if (signedInUser.role === "admin") {
       navigate("/admin", { replace: true });
     } else {
-      const from = location.state?.from;
+      const from = location.state?.from?.pathname;
 
       const safeDestination =
         from && !from.startsWith("/admin")
@@ -173,7 +173,7 @@ export function LoginPage() {
     setNotice("");
 
     try {
-      const signedInUser = await login(email.trim(), password);
+      const signedInUser = await login(email.trim(), password, rememberMe);
       redirectAfterLogin(signedInUser);
     } catch (err) {
       setError(err.message || "Unable to sign in. Please try again.");
@@ -200,9 +200,10 @@ export function LoginPage() {
       setLoading(false);
     }
   };
-
   const handleSendSignupCode = async (e) => {
     e?.preventDefault?.();
+
+    if (loading) return;
 
     setLoading(true);
     setError("");
@@ -212,18 +213,19 @@ export function LoginPage() {
     try {
       const res = await sendSignupCode(
         name.trim(),
-        email.trim(),
+        email.trim().toLowerCase(),
         password,
         country.trim(),
         city.trim()
       );
 
       setRegisterStep("verify");
-      setResendCooldown(30);
+      setVerificationCode("");
+      setResendCooldown(60);
 
       setNotice(
         res.message ||
-          `We sent a 6-digit verification code to ${email.trim()}.`
+        `We sent a 6-digit verification code to ${email.trim()}.`
       );
 
       if (res.devVerificationCode) {

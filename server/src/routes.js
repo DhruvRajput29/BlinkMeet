@@ -36,6 +36,8 @@ import Contact from "./models/Contact.js";
 import ResetToken from "./models/ResetToken.js";
 import EmailVerification from "./models/EmailVerification.js";
 
+import { cleanText as filterText } from "./utils/safety.js";
+
 const asyncHandler = (fn) => (req, res, next) =>
   Promise.resolve(fn(req, res, next)).catch(next);
 
@@ -50,6 +52,7 @@ const sanitizeUser = (user) => {
   const {
     passwordHash,
     googleId,
+    firebaseUid,
     __v,
     _id,
     ...safeUser
@@ -91,6 +94,11 @@ const hasBlockedEither = (user, otherUser) =>
   (user?.blockedUsers || []).includes(otherUser.id) ||
   (otherUser?.blockedUsers || []).includes(user.id);
 
+const escapeRegex = (value) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+const isShownOnline = (user) =>
+  user.preferences?.showOnlineStatus !== false &&
+  runtimeState.onlineUsers.has(user.id);
+
 const getFriendProfile = (user) => ({
   id: user.id,
   name: user.name,
@@ -100,7 +108,7 @@ const getFriendProfile = (user) => ({
   avatar: user.avatar || null,
   avatarUrl: user.avatarUrl || null,
   avatarColor: user.avatarColor,
-  online: runtimeState.onlineUsers.has(user.id),
+  online: isShownOnline(user),
 });
 
 const areFriends = async (userId, friendId) =>
@@ -301,6 +309,13 @@ export function createRouter() {
         });
       }
 
+      const previous = await EmailVerification.findOne({ email: cleanEmail }).lean();
+      if (previous && Date.now() - new Date(previous.createdAt).getTime() < 60_000) {
+        return res.status(429).json({
+          error: "Please wait 60 seconds before asking for a new code.",
+        });
+      }
+
       const code = crypto.randomInt(100000, 1000000).toString();
       const expiresAt = new Date(Date.now() + 15 * 60_000);
 
@@ -329,24 +344,22 @@ export function createRouter() {
         actorRole: "guest",
         action: "REGISTRATION_CODE_SENT",
         category: "authentication",
-        description: `Verification code sent to ${cleanEmail}.`,
-        metadata: { emailSent: mailResult.delivered, mode: mailResult.mode },
+        description: mailResult.delivered
+          ? `Verification code sent to ${cleanEmail}.`
+          : `Verification email to ${cleanEmail} failed.`,
+        status: mailResult.delivered ? "success" : "failed",
       });
 
+      if (!mailResult.delivered) {
+        return res.status(502).json({
+          error: "We could not send the email. Please try again later.",
+        });
+      }
+
       return res.json({
-        message: mailResult.delivered
-          ? `Verification code sent to ${cleanEmail}.`
-          : `Verification code generated for ${cleanEmail}.`,
+        message: `Verification code sent to ${cleanEmail}.`,
         email: cleanEmail,
-        emailSent: mailResult.delivered,
-        ...(!mailResult.delivered && process.env.NODE_ENV !== "production"
-          ? {
-            devVerificationCode: code,
-            ...(mailResult.previewUrl
-              ? { previewUrl: mailResult.previewUrl }
-              : {}),
-          }
-          : {}),
+        emailSent: true,
       });
     })
   );
@@ -511,6 +524,276 @@ export function createRouter() {
       return res.status(201).json({
         token: signToken(newUser),
         user: sanitizeUser(newUser),
+      });
+    })
+  );
+
+  // Firebase Email/Password registration after email verification.
+  // The client sends a Firebase ID token only after the user clicks
+  // the verification link and refreshes their Firebase user record.
+  router.post(
+    "/auth/firebase-email",
+    asyncHandler(async (req, res) => {
+      const { credential, name, country, city } = req.body || {};
+
+      if (!credential || typeof credential !== "string") {
+        return res.status(400).json({
+          error: "Firebase authentication credential is required.",
+        });
+      }
+
+      let decodedToken;
+
+      try {
+        decodedToken = await verifyFirebaseIdToken(credential);
+      } catch (error) {
+        console.error("Firebase email token verification failed:", {
+          code: error?.code || "UNKNOWN",
+          message: error?.message || "Unknown Firebase Admin verification error.",
+        });
+
+        return res.status(401).json({
+          error: "Firebase authentication could not be verified. Please sign in again.",
+        });
+      }
+
+      if (decodedToken.firebase?.sign_in_provider !== "password") {
+        return res.status(401).json({
+          error: "Please use email and password to register with this endpoint.",
+        });
+      }
+
+      if (decodedToken.email_verified !== true) {
+        return res.status(403).json({
+          error: "Please verify your email address before creating your BlinkMeet account.",
+        });
+      }
+
+      const cleanEmail = String(decodedToken.email || "")
+        .trim()
+        .toLowerCase();
+      const cleanName = String(name || decodedToken.name || "")
+        .trim()
+        .slice(0, 50);
+      const cleanCountry = String(country || "").trim().slice(0, 80);
+      const cleanCity = String(city || "").trim().slice(0, 80);
+
+      if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+        return res.status(400).json({
+          error: "A valid verified email address is required.",
+        });
+      }
+
+      if (cleanName.length < 2) {
+        return res.status(400).json({
+          error: "Display name must be at least 2 characters.",
+        });
+      }
+
+      if (!cleanCountry || !cleanCity) {
+        return res.status(400).json({
+          error: "Please provide your country and city.",
+        });
+      }
+
+      const settings = await getPlatformSettings();
+
+      if (!settings.allowNewRegistrations) {
+        return res.status(403).json({
+          error: "New registrations are temporarily paused.",
+        });
+      }
+
+      const existingUser = await User.findOne({ email: cleanEmail }).lean();
+
+      if (existingUser) {
+        return res.status(409).json({
+          error: "An account with that email already exists. Please log in instead.",
+        });
+      }
+
+      const palette = [
+        "#3b2d7d",
+        "#4f46e5",
+        "#0d9488",
+        "#2563eb",
+        "#7c3aed",
+      ];
+
+      const newUser = await User.create({
+        id: `usr-${crypto.randomUUID().slice(0, 8)}`,
+        friendCode: await generateUniqueFriendCode(),
+        name: cleanName,
+        email: cleanEmail,
+        authProvider: "firebase",
+        firebaseUid: decodedToken.uid,
+        // Firebase manages the password for this account.
+        passwordHash: null,
+        emailVerified: true,
+        role: "user",
+        status: "active",
+        isDemo: false,
+        country: cleanCountry,
+        city: cleanCity,
+        avatarColor: palette[Math.floor(Math.random() * palette.length)],
+        bio: "",
+        preferences: {
+          topic: "Any",
+          showOnlineStatus: true,
+          allowTypingIndicator: true,
+        },
+        blockedUsers: [],
+        createdAt: now(),
+      });
+
+      await createNotification({
+        userId: newUser.id,
+        type: "system",
+        title: "Welcome to BlinkMeet",
+        body: "Your email is verified and your account is ready. Update your profile or start chatting!",
+        link: "/random-chat",
+      });
+
+      await recordActivity(req, {
+        actorId: newUser.id,
+        actorName: newUser.name,
+        actorEmail: newUser.email,
+        actorRole: newUser.role,
+        action: "USER_REGISTERED",
+        category: "authentication",
+        description: `${newUser.name} registered after verifying their email with Firebase.`,
+        targetUserId: newUser.id,
+        targetUserName: newUser.name,
+        metadata: {
+          registrationMethod: "firebase_email",
+          firebaseUid: decodedToken.uid,
+          friendCode: newUser.friendCode,
+        },
+      });
+
+      return res.status(201).json({
+        token: signToken(newUser),
+        user: sanitizeUser(newUser),
+      });
+    })
+  );
+
+  // Firebase Email/Password login. Firebase validates the password on the client;
+  // this endpoint verifies the ID token and issues the normal BlinkMeet session.
+  router.post(
+    "/auth/firebase-email/login",
+    asyncHandler(async (req, res) => {
+      const { credential } = req.body || {};
+
+      if (!credential || typeof credential !== "string") {
+        return res.status(400).json({
+          error: "Firebase authentication credential is required.",
+        });
+      }
+
+      let decodedToken;
+
+      try {
+        decodedToken = await verifyFirebaseIdToken(credential);
+      } catch (error) {
+        console.error("Firebase email login token verification failed:", {
+          code: error?.code || "UNKNOWN",
+          message: error?.message || "Unknown Firebase Admin verification error.",
+        });
+
+        return res.status(401).json({
+          error: "Firebase authentication could not be verified. Please sign in again.",
+        });
+      }
+
+      if (decodedToken.firebase?.sign_in_provider !== "password") {
+        return res.status(401).json({
+          error: "Please sign in using your email and password.",
+        });
+      }
+
+      if (decodedToken.email_verified !== true) {
+        return res.status(403).json({
+          error: "Please verify your email address before logging in.",
+        });
+      }
+
+      const email = String(decodedToken.email || "").trim().toLowerCase();
+      if (!email || !decodedToken.uid) {
+        return res.status(401).json({
+          error: "The Firebase account is missing required information.",
+        });
+      }
+
+      let user = await User.findOne({ firebaseUid: decodedToken.uid }).lean();
+
+      // Migrate accounts created by the earlier Firebase registration route,
+      // which stored authProvider="local" and did not save the Firebase UID.
+      if (!user) {
+        const legacyFirebaseUser = await User.findOne({ email }).lean();
+
+        if (
+          legacyFirebaseUser &&
+          legacyFirebaseUser.authProvider === "local" &&
+          legacyFirebaseUser.emailVerified === true
+        ) {
+          const hasPasswordHash = await User.findOne({ id: legacyFirebaseUser.id })
+            .select("+passwordHash")
+            .lean();
+
+          if (!hasPasswordHash?.passwordHash) {
+            user = await User.findOneAndUpdate(
+              { id: legacyFirebaseUser.id, authProvider: "local" },
+              { $set: { authProvider: "firebase", firebaseUid: decodedToken.uid } },
+              { new: true }
+            ).lean();
+          }
+        }
+      }
+
+      if (!user || user.email !== email) {
+        return res.status(401).json({
+          error: "No BlinkMeet account is linked to this Firebase email. Please register first.",
+        });
+      }
+
+      if (user.role === "admin") {
+        return res.status(403).json({
+          error: "Administrator accounts must sign in with email and password.",
+        });
+      }
+
+      if (user.status !== "active") {
+        await recordActivity(req, {
+          actorId: user.id,
+          actorName: user.name,
+          actorEmail: user.email,
+          actorRole: user.role,
+          action: "LOGIN_BLOCKED",
+          category: "authentication",
+          description: `Firebase email login blocked because account is ${user.status}.`,
+          status: "blocked",
+        });
+
+        return res.status(403).json({
+          error: `Account is ${user.status}. Contact support.`,
+        });
+      }
+
+      await recordActivity(req, {
+        actorId: user.id,
+        actorName: user.name,
+        actorEmail: user.email,
+        actorRole: user.role,
+        action: "USER_LOGIN",
+        category: "authentication",
+        description: `${user.name} logged in with Firebase email/password.`,
+        metadata: { provider: "firebase_email" },
+      });
+
+      return res.json({
+        token: signToken(user),
+        user: sanitizeUser(user),
       });
     })
   );
@@ -892,7 +1175,7 @@ export function createRouter() {
 
       const genericResponse = {
         message:
-          "If an eligible account exists for that email, a reset code has been generated.",
+          "If an eligible account exists for that email, a reset code has been sent.",
       };
 
       if (
@@ -903,13 +1186,18 @@ export function createRouter() {
         return res.json(genericResponse);
       }
 
+      const previous = await ResetToken.findOne({ email: cleanEmail }).lean();
+      if (previous && Date.now() - new Date(previous.createdAt).getTime() < 60_000) {
+        return res.json(genericResponse);
+      }
+
       const code = crypto.randomInt(100000, 1000000).toString();
       const expiresAt = new Date(Date.now() + 15 * 60_000);
 
       await ResetToken.findOneAndUpdate(
         { email: cleanEmail },
         {
-          $set: { code, expiresAt, createdAt: now() },
+          $set: { code, expiresAt, attempts: 0, createdAt: now() },
         },
         { upsert: true, new: true }
       );
@@ -930,14 +1218,12 @@ export function createRouter() {
         description: "A password reset code was requested.",
       });
 
-      return res.json({
-        message: mailResult.delivered
-          ? `Reset code sent to ${cleanEmail}.`
-          : "Reset code generated for prototype verification.",
-        ...(!mailResult.delivered && process.env.NODE_ENV !== "production"
-          ? { demoResetCode: code }
-          : {}),
-      });
+      if (!mailResult.delivered) {
+        console.error("Password reset email could not be sent.");
+      }
+
+      // Same reply whether or not the account exists.
+      return res.json(genericResponse);
     })
   );
 
@@ -966,6 +1252,16 @@ export function createRouter() {
       const record = await ResetToken.findOne({
         email: cleanEmail,
       }).lean();
+
+      // Lock the code after 5 wrong tries.
+      if (record && (record.attempts || 0) >= 5) {
+        return res.status(429).json({
+          error: "Too many failed attempts. Please request a new code.",
+        });
+      }
+      if (record && record.code !== String(code || "")) {
+        await ResetToken.updateOne({ email: cleanEmail }, { $inc: { attempts: 1 } });
+      }
 
       if (
         !record ||
@@ -1011,6 +1307,19 @@ export function createRouter() {
   router.get("/auth/me", requireAuth, (req, res) => {
     res.json({ user: sanitizeUser(req.user) });
   });
+
+  router.post(
+    "/auth/logout",
+    requireAuth,
+    asyncHandler(async (req, res) => {
+      await recordActivity(req, {
+        action: req.user.role === "admin" ? "ADMIN_LOGOUT" : "USER_LOGOUT",
+        category: "authentication",
+        description: `${req.user.name} logged out.`,
+      });
+      return res.json({ ok: true });
+    })
+  );
 
   // ==================== User Profile & Settings ====================
 
@@ -1429,7 +1738,7 @@ export function createRouter() {
             avatarUrl: user.avatarUrl || null,
             avatarColor: user.avatarColor,
             topic: user.preferences?.topic || "Any",
-            online: runtimeState.onlineUsers.has(user.id),
+            online: isShownOnline(user),
             friendStatus: friendship
               ? "friends"
               : sentRequest
@@ -1980,7 +2289,7 @@ export function createRouter() {
             avatarColor: viewer.avatarColor,
             avatar: viewer.avatar || null,
             avatarUrl: viewer.avatarUrl || null,
-            online: runtimeState.onlineUsers.has(viewer.id),
+            online: isShownOnline(viewer),
           },
         };
       }).filter(Boolean);
@@ -2100,7 +2409,7 @@ export function createRouter() {
             avatar: user.avatar || null,
             avatarUrl: user.avatarUrl || null,
             avatarColor: user.avatarColor,
-            online: runtimeState.onlineUsers.has(user.id),
+            online: isShownOnline(user),
             lastMessage,
             unreadCount,
           };
@@ -2158,18 +2467,22 @@ export function createRouter() {
         id: makeId("dm"),
         senderId: req.user.id,
         recipientId,
-        text: cleanText,
+        text: await filterText(cleanText),
         read: false,
         createdAt: now(),
       };
 
       await DirectMessage.create(msg);
 
+      for (const sid of runtimeState.onlineUsers.get(recipientId) || []) {
+        runtimeState.io?.to(sid).emit("dm:new", { senderId: req.user.id });
+      }
+
       await createNotification({
         userId: recipientId,
         type: "message",
         title: "New Message",
-        body: `${req.user.name}: ${cleanText.slice(0, 60)}`,
+        body: `${req.user.name}: ${msg.text.slice(0, 60)}`,
         link: "/messages",
         createdAt: msg.createdAt,
       });
@@ -2372,7 +2685,7 @@ export function createRouter() {
     requireAuth,
     requireAdmin,
     asyncHandler(async (req, res) => {
-      const q = String(req.query.q || "").trim();
+      const q = escapeRegex(String(req.query.q || "").trim());
 
       const filter = q
         ? {
@@ -2640,7 +2953,7 @@ export function createRouter() {
     requireAuth,
     requireAdmin,
     asyncHandler(async (req, res) => {
-      const q = String(req.query.q || "").trim().toLowerCase();
+      const q = escapeRegex(String(req.query.q || "").trim().toLowerCase());
       const role = String(req.query.role || "all").toLowerCase();
       const category = String(req.query.category || "all").toLowerCase();
       const status = String(req.query.status || "all").toLowerCase();

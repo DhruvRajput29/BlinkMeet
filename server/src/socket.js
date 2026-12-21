@@ -3,6 +3,7 @@ import { verifyToken } from "./auth.js";
 import User from "./models/User.js";
 import Setting from "./models/Setting.js";
 import Activity from "./models/Activity.js";
+import { cleanText as filterText, inMaintenance } from "./utils/safety.js";
 
 export const runtimeState = {
   onlineUsers: new Map(),
@@ -360,6 +361,18 @@ export function initSocket(io) {
   io.on("connection", (socket) => {
     const userId = socket.userId;
 
+    // Block new chats and messages during maintenance.
+    socket.use(async ([event], next) => {
+      const blocked = ["queue:join", "queue:bot", "chat:next", "chat:message"];
+      if (blocked.includes(event) && (await inMaintenance())) {
+        socket.emit("chat:error", {
+          message: "BlinkMeet is under maintenance. Please try again later.",
+        });
+        return;
+      }
+      next();
+    });
+
     const pendingDisconnect = runtimeState.disconnectTimers.get(userId);
     if (pendingDisconnect) {
       clearTimeout(pendingDisconnect);
@@ -385,10 +398,14 @@ export function initSocket(io) {
         description: "User came online.",
       });
 
-      io.emit("presence:changed", {
-        userId,
-        online: true,
-      });
+      void User.findOne({ id: userId })
+        .lean()
+        .then((found) => {
+          io.emit("presence:changed", {
+            userId,
+            online: found?.preferences?.showOnlineStatus !== false,
+          });
+        });
     }
 
     io.emit("presence:count", {
@@ -590,7 +607,7 @@ export function initSocket(io) {
           id: crypto.randomUUID(),
           roomId,
           senderId: userId,
-          text: cleanText,
+          text: await filterText(cleanText),
           timestamp: new Date().toISOString(),
         };
 

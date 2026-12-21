@@ -2,14 +2,18 @@
 const TOKEN_KEY = "blinkmeet_token";
 
 export function getToken() {
-  return localStorage.getItem(TOKEN_KEY);
+  return (
+    sessionStorage.getItem(TOKEN_KEY) || localStorage.getItem(TOKEN_KEY)
+  );
 }
 
-export function setToken(token) {
+// remember = false keeps the login only until the tab is closed.
+export function setToken(token, remember = true) {
+  sessionStorage.removeItem(TOKEN_KEY);
+  localStorage.removeItem(TOKEN_KEY);
+
   if (token) {
-    localStorage.setItem(TOKEN_KEY, token);
-  } else {
-    localStorage.removeItem(TOKEN_KEY);
+    (remember ? localStorage : sessionStorage).setItem(TOKEN_KEY, token);
   }
 }
 
